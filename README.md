@@ -13,6 +13,8 @@
 
 ![暗色总览](docs/screenshots/dark-overview.png)
 
+![管理员登录](docs/screenshots/login-dark.png)
+
 截图按 1900×1040 截；亮色是默认，暗色走 `[data-theme="dark"]`，首次打开跟随系统。
 总览在 1900×1040 下整屏不滚动（`web/tests/smoke.mjs` 会拦）。
 
@@ -62,7 +64,7 @@
 
 - 新指标第一次出现就出现在 `/api/v1/metrics` 与所有下拉框里
 - 设备的模块列表来自 `status`，不再有 `DEVICES` 常量
-- 演示数据每次 `./run.sh` 都会重抽板子与模块组合（`edge/sim.py` 的 `fleet()`）
+- 显式跑 `EDGE_AUTOSEED=1 ./run.sh` 时，演示数据会重抽板子与模块组合（`edge/sim.py` 的 `fleet()`）
 
 `catalog` 表就是「这台设备有哪些指标」的唯一事实来源，分析层、热力图、
 上云报表全部从它取标签和单位。
@@ -87,7 +89,7 @@ ECharts 图表与数据流缩略图都会跟着换主题；紧凑密度（行高
 
 ```bash
 python3 -m pip install -r requirements.txt
-./run.sh                       # 首次自动写入 7 天演示数据
+./run.sh                       # 默认空库；要演示：EDGE_DEMO=1 EDGE_AUTOSEED=1 ./run.sh
 # http://127.0.0.1:8001
 ```
 
@@ -168,10 +170,12 @@ docker restart mt-mqtt
 - **摄取认身份**：MQTT 落库前比对「主题里的 deviceId」与「载荷里的 device_id」，
   不一致拒收；已吊销的设备在摄取入口统一拦住（HTTP 与 MQTT 都走这里）。
   HTTP 兜底通道的身份来自反代填的 `X-Device-Id`，且必须带 `EDGE_INGEST_TOKEN`。
-- **管理台按「内网」定位**：文档把公网管理台排除在范围外，所以管理接口不强制令牌，
-  但部署面必须收在本机或内网——systemd 单元默认 `--host 127.0.0.1`，compose 也只
-  绑 `127.0.0.1:8001`。要在内网多机访问，先配 `EDGE_ADMIN_TOKEN`（前端不带令牌时
-  自己逐个 curl 即可）。
+- **管理台按「内网」定位**：部署面必须收在本机或内网——systemd 单元默认
+  `--host 127.0.0.1`，compose 也只绑 `127.0.0.1:8001`。
+- **管理员登录**：配 `EDGE_ADMIN_PASSWORD` + `EDGE_ADMIN_TOTP` 后网页先出登录页；
+  两项都留空时保持本机开放。只配 `EDGE_ADMIN_TOKEN` 仍可用 curl 的 Bearer 访问。
+- **演示数据默认关**：空库不会再自动 seed。要演示用 `EDGE_DEMO=1 EDGE_AUTOSEED=1 ./run.sh`；
+  清掉本机演示库用 `scripts/reset-demo.sh`（会删整库，真实设备别跑）。
 - **续签要管理员**：`POST /devices/{id}/renew` 从「共享摄取令牌」提到管理员权限。
   以前 device_id 由调用方给，拿到令牌就能给任意设备签一张 CN 对得上的证书。
 - **mDNS 没有信任根就不采信**：没配 `EDGE_CLOUD_CA` 时，广播来的云地址一律不用

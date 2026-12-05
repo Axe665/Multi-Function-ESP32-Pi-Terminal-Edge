@@ -66,6 +66,10 @@ def _ingest_token() -> str:
 
 INGEST_TOKEN = _ingest_token()
 ADMIN_TOKEN = _env("EDGE_ADMIN_TOKEN")
+# 管理员登录：口令 + TOTP（同云端）。留空等于不启用，管理接口保持本机开放
+ADMIN_PASSWORD = _env("EDGE_ADMIN_PASSWORD")
+ADMIN_TOTP = _env("EDGE_ADMIN_TOTP")
+SESSION_KEY = _env("EDGE_SESSION_KEY")
 
 K_MIN = int(_env("EDGE_K_MIN", "5"))
 # 文档 §8.4：单条写入上限。5 min 窗口的聚合报文远小于此，超过就是异常或攻击
@@ -131,8 +135,8 @@ AUDIT_KEEP_DAYS = int(_env("EDGE_AUDIT_KEEP_DAYS", "365"))
 ALERT_STATE_KEEP_DAYS = int(_env("EDGE_ALERT_STATE_KEEP_DAYS", "90"))
 # 每日快照 + 7 天保留（文档 §5.1）
 SNAPSHOT_KEEP = int(_env("EDGE_SNAPSHOT_KEEP", "7"))
-# 演示模式：compose 默认开，UI 挂「演示模式」横幅（文档 §8.5）
-DEMO = _env("EDGE_DEMO", "1") != "0"
+# 演示模式：默认关。需要演示数据时显式 EDGE_DEMO=1，并由 EDGE_AUTOSEED=1 / edge.seed 灌
+DEMO = _env("EDGE_DEMO", "0") != "0"
 BUILD = _env("EDGE_BUILD", "dev")
 
 

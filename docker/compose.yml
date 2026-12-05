@@ -35,6 +35,10 @@ x-edge: &edge
     EDGE_CLOUD_TOKEN: ${EDGE_CLOUD_TOKEN:-}
     EDGE_INGEST_TOKEN: ${EDGE_INGEST_TOKEN:-}
     EDGE_ADMIN_TOKEN: ${EDGE_ADMIN_TOKEN:-}
+    # 管理员登录（口令 + TOTP）；两项都留空 = 本机开放，不弹登录页
+    EDGE_ADMIN_PASSWORD: ${EDGE_ADMIN_PASSWORD:-}
+    EDGE_ADMIN_TOTP: ${EDGE_ADMIN_TOTP:-}
+    EDGE_SESSION_KEY: ${EDGE_SESSION_KEY:-}
     EDGE_K_MIN: ${EDGE_K_MIN:-5}
     EDGE_AUTO_ENCRYPT: ${EDGE_AUTO_ENCRYPT:-1}
     EDGE_INGEST_RATE: ${EDGE_INGEST_RATE:-120}
@@ -44,7 +48,7 @@ x-edge: &edge
     EDGE_AUTOSEED: ${EDGE_AUTOSEED:-0}
     # mDNS 交给宿主 Avahi（scripts/install_avahi.sh）；容器里看到的不是局域网
     EDGE_MDNS: "0"
-    EDGE_DEMO: ${EDGE_DEMO:-1}
+    EDGE_DEMO: ${EDGE_DEMO:-0}
     EDGE_BUILD: ${EDGE_BUILD:-compose-dev}
     TZ: Asia/Shanghai
 

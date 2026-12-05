@@ -100,7 +100,9 @@ const option = computed(() => {
             </select>
           </label>
         </div>
-        <ChartBox :option="option" height="300px" :label="`${detail.device.name} 24 小时趋势`" />
+        <ChartBox :option="option" height="300px" :label="`${detail.device.name} 24 小时趋势`"
+                  :empty="!series?.points?.length" empty-text="暂无趋势"
+                  empty-hint="这台设备还没有可用的 24 小时数据。" />
       </section>
 
       <section class="md-card span-4">

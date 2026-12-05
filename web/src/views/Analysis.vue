@@ -236,7 +236,8 @@ const wordOption = computed(() => {
             {{ heat?.label }}，色深是相对基线的 z（±2.5 截断）；悬停看均值与窗口数
           </span>
         </div>
-        <ChartBox :option="heatOption" height="320px" label="24 小时乘 7 天的时段热力图" />
+        <ChartBox :option="heatOption" height="320px" label="24 小时乘 7 天的时段热力图"
+                  :empty="!heat?.cells?.length" empty-text="暂无时段热力" />
       </section>
 
       <section class="md-card span-7">
@@ -244,7 +245,8 @@ const wordOption = computed(() => {
           <h2>异常窗口</h2>
           <span class="meta">连续 2 个窗口 |z| ≥ 2.5，最近 7 天 {{ anomalies.length }} 个</span>
         </div>
-        <ChartBox :option="anomalyOption" height="224px" label="各设备的异常窗口" />
+        <ChartBox :option="anomalyOption" height="224px" label="各设备的异常窗口"
+                  :empty="!anomalies.length" empty-text="最近 7 天没有异常窗口" />
         <ul class="counts">
           <li v-for="d in counts" :key="d.device_id">
             <span class="sev" :class="d.count ? 'sev--notice' : 'sev--ok'">
@@ -260,7 +262,8 @@ const wordOption = computed(() => {
           <h2>建议用词</h2>
           <span class="meta">最近 7 天，词典分词</span>
         </div>
-        <ChartBox :option="wordOption" height="224px" :on-click="drillWord" label="建议文本的词云" />
+        <ChartBox :option="wordOption" height="224px" :on-click="drillWord" label="建议文本的词云"
+                  :empty="!words.length" empty-text="暂无词云" />
         <p class="md-muted small hint">只统计用词频次，不表示严重程度；点词看原文。</p>
       </section>
 

@@ -176,7 +176,8 @@ const cloud = () => [
         <h2>发件箱</h2>
         <span class="meta">{{ outbox.length }} 份</span>
       </div>
-      <ChartBox :option="outboxOption" height="140px" label="发件箱按状态统计" />
+      <ChartBox :option="outboxOption" height="140px" label="发件箱按状态统计"
+                :empty="!outbox.length" empty-text="发件箱是空的" />
     </section>
 
     <section class="md-card span-6">
@@ -184,7 +185,8 @@ const cloud = () => [
         <h2>上报间隔</h2>
         <span class="meta">相邻报表的生成间隔</span>
       </div>
-      <ChartBox :option="intervalOption" height="140px" label="相邻报表的生成间隔分布" />
+      <ChartBox :option="intervalOption" height="140px" label="相邻报表的生成间隔分布"
+                :empty="outbox.length < 2" empty-text="报表还不够" empty-hint="至少两份报表才能算间隔。" />
     </section>
 
     <section class="md-card span-6">

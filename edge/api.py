@@ -10,12 +10,12 @@ from typing import Any
 
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from . import (analysis, catalog, cloudpush, config, ingest, mdns, models,
-               mqtt, scheduler, security, sim, store)
+from . import (analysis, auth, catalog, cloudpush, config, ingest, mdns,
+               models, mqtt, scheduler, security, sim, store)
 
 router = APIRouter(prefix="/api/v1")
 
@@ -35,18 +35,48 @@ def _model_name(name: str) -> str:
     return (m.group(0).strip() if m else name) or ""
 
 
-def admin_guard(authorization: str | None = Header(default=None)) -> None:
-    """设了 EDGE_ADMIN_TOKEN 才校验；单机演示默认关闭，见 README。
+def admin_guard(request: Request, authorization: str | None = Header(default=None)) -> None:
+    """放行顺序：Bearer 令牌 → 登录会话 → 未配置任何凭据（本机默认开放）。
 
-    文档把管理台划在「内网」范围（§10 范围排除里写的是公网管理台），所以这里
-    不再强制令牌，但部署面必须收在本机或内网：见 deploy/systemd 的 loopback
-    绑定与 README 的 EDGE_ADMIN_TOKEN 说明。
+    和云不同：云端什么都没配时默认 403；边是单机设备，保持改造前的开放语义，
+    配了 EDGE_ADMIN_TOKEN 或 EDGE_ADMIN_PASSWORD 才开始拦。
     """
-    if not config.ADMIN_TOKEN:
-        return
-    if not authorization or not secrets.compare_digest(
+    if config.ADMIN_TOKEN and authorization and secrets.compare_digest(
             authorization, f"Bearer {config.ADMIN_TOKEN}"):
+        return
+    if auth.required():
+        if auth.check_session(request.cookies.get(auth.COOKIE)):
+            return
+        raise HTTPException(401, "需要登录")
+    if config.ADMIN_TOKEN:
         raise HTTPException(401, "需要管理员令牌")
+    return
+
+
+@router.get("/auth/state")
+def auth_state(request: Request) -> dict[str, Any]:
+    return auth.state(request.cookies.get(auth.COOKIE))
+
+
+@router.post("/auth/login")
+def auth_login(body: dict[str, Any], request: Request, response: Response) -> dict[str, Any]:
+    # 失败计数按来源 IP 记；经反代时 X-Forwarded-For 由代理写入
+    xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    ip = xff or (request.client.host if request.client else "")
+    result = auth.login(str(body.get("password", "")), str(body.get("code", "")), ip)
+    if not result["ok"]:
+        raise HTTPException(429 if result.get("wait") else 401, result["error"])
+    secure = (request.url.scheme == "https"
+              or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https")
+    response.set_cookie(auth.COOKIE, result["token"], httponly=True, samesite="lax",
+                        secure=secure, max_age=auth.SESSION_TTL, path="/")
+    return {"ok": True}
+
+
+@router.post("/auth/logout")
+def auth_logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(auth.COOKIE, path="/")
+    return {"ok": True}
 
 
 def ingest_guard(authorization: str | None = Header(default=None)) -> str:
@@ -552,7 +582,7 @@ def ai_generate(body: dict[str, Any]) -> Any:
         return JSONResponse({"status": 200, "body": r.text[:2000]})
 
 
-@router.get("/health", dependencies=admin)
+@router.get("/health")
 def health() -> dict[str, Any]:
     try:
         with store.connect() as conn:
@@ -570,6 +600,7 @@ def health() -> dict[str, Any]:
         "db": "ok" if db_ok else "fail",
         "ingest_token": "set" if config.INGEST_TOKEN else "open",
         "admin_token": "set" if config.ADMIN_TOKEN else "open",
+        "auth_required": auth.required(),
         "cloud_url": config.CLOUD_URL or None,
         "cloud": {"configured": bool(config.CLOUD_URL),
                   "last_sent_at": (last or {}).get("sent_at"),
