@@ -63,6 +63,11 @@ async function doLogout() {
         <span v-if="demo" class="md-chip" role="status">演示数据</span>
         <div class="appbar-actions">
           <slot name="appbar"></slot>
+          <RouterLink v-if="!auth.required" to="/settings" class="md-chip auth-chip"
+                      title="未设管理员口令，点此设置">
+            <Icon name="lock_open" :size="16" />
+            <span>未设口令</span>
+          </RouterLink>
           <button
             v-if="auth.required"
             class="md-btn md-btn--icon"
