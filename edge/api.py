@@ -58,6 +58,13 @@ def auth_state(request: Request) -> dict[str, Any]:
     return auth.state(request.cookies.get(auth.COOKIE))
 
 
+def _set_session_cookie(request: Request, response: Response, token: str) -> None:
+    secure = (request.url.scheme == "https"
+              or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https")
+    response.set_cookie(auth.COOKIE, token, httponly=True, samesite="lax",
+                        secure=secure, max_age=auth.SESSION_TTL, path="/")
+
+
 @router.post("/auth/login")
 def auth_login(body: dict[str, Any], request: Request, response: Response) -> dict[str, Any]:
     # 失败计数按来源 IP 记；经反代时 X-Forwarded-For 由代理写入
@@ -66,10 +73,7 @@ def auth_login(body: dict[str, Any], request: Request, response: Response) -> di
     result = auth.login(str(body.get("password", "")), str(body.get("code", "")), ip)
     if not result["ok"]:
         raise HTTPException(429 if result.get("wait") else 401, result["error"])
-    secure = (request.url.scheme == "https"
-              or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https")
-    response.set_cookie(auth.COOKIE, result["token"], httponly=True, samesite="lax",
-                        secure=secure, max_age=auth.SESSION_TTL, path="/")
+    _set_session_cookie(request, response, result["token"])
     return {"ok": True}
 
 
@@ -91,6 +95,37 @@ def ingest_guard(authorization: str | None = Header(default=None)) -> str:
 
 admin = [Depends(admin_guard)]
 device = [Depends(ingest_guard)]
+
+
+@router.get("/auth/config", dependencies=admin)
+def auth_config() -> dict[str, Any]:
+    return auth.config_state()
+
+
+@router.get("/auth/totp", dependencies=admin)
+def auth_new_totp() -> dict[str, str]:
+    return auth.new_totp()
+
+
+@router.put("/auth/config", dependencies=admin)
+def auth_config_put(body: dict[str, Any], request: Request,
+                    response: Response) -> dict[str, Any]:
+    # 已经启用时必须报出当前口令：拿到一个会话不等于能换掉口令
+    if auth.required() and not auth.check_password(str(body.get("current") or "")):
+        raise HTTPException(401, "当前口令不正确")
+    try:
+        # totp 缺省 = 沿用现有密钥；显式传空串才是清除
+        totp = body.get("totp")
+        auth.set_credentials(str(body.get("password") or ""),
+                             None if totp is None else str(totp))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if auth.required():
+        # 口令变了，旧 cookie 的签名已经不匹配；给当前浏览器换一张新的
+        _set_session_cookie(request, response, auth.issue_session())
+    else:
+        response.delete_cookie(auth.COOKIE, path="/")
+    return auth.config_state()
 
 
 def _module_list(device_id: str, module_ids: list[int]) -> list[dict[str, Any]]:

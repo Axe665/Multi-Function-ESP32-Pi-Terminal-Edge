@@ -35,7 +35,7 @@ x-edge: &edge
     EDGE_CLOUD_TOKEN: ${EDGE_CLOUD_TOKEN:-}
     EDGE_INGEST_TOKEN: ${EDGE_INGEST_TOKEN:-}
     EDGE_ADMIN_TOKEN: ${EDGE_ADMIN_TOKEN:-}
-    # 管理员登录（口令 + TOTP）；两项都留空 = 本机开放，不弹登录页
+    # 管理员登录：网页「设置」里设更省事；这两项只在库里还没有凭据时当初始值
     EDGE_ADMIN_PASSWORD: ${EDGE_ADMIN_PASSWORD:-}
     EDGE_ADMIN_TOTP: ${EDGE_ADMIN_TOTP:-}
     EDGE_SESSION_KEY: ${EDGE_SESSION_KEY:-}

@@ -21,6 +21,12 @@ from edge.main import app  # noqa: E402
 SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # RFC 6238 的测试密钥
 
 
+def _clear_db() -> None:
+    """库里的凭据优先于 env，用例之间必须清干净。"""
+    with store.connect() as conn:
+        conn.execute("DELETE FROM auth_config")
+
+
 class TotpTest(unittest.TestCase):
     def test_rfc_vector(self):
         # RFC 6238 附录 B：T=59，SHA1，8 位 → 94287082
@@ -56,6 +62,7 @@ class GuardTest(unittest.TestCase):
 
     def setUp(self):
         self.client.cookies.clear()
+        _clear_db()
         config.ADMIN_PASSWORD = "correct horse"
         config.ADMIN_TOTP = SECRET
         config.ADMIN_TOKEN = ""
@@ -66,6 +73,7 @@ class GuardTest(unittest.TestCase):
         config.ADMIN_PASSWORD = ""
         config.ADMIN_TOTP = ""
         config.ADMIN_TOKEN = ""
+        _clear_db()
         auth.reset_lockout()
 
     def test_default_open_without_any_credential(self):
@@ -92,12 +100,13 @@ class GuardTest(unittest.TestCase):
         r = self.client.post("/api/v1/auth/login", json={"password": "x", "code": "000000"})
         self.assertEqual(r.status_code, 401)
 
-    def test_password_only_is_rejected(self):
+    def test_password_only_login_works(self):
+        """TOTP 是可选的：只配口令也能登录。"""
         config.ADMIN_TOTP = ""
         r = self.client.post("/api/v1/auth/login",
                              json={"password": "correct horse", "code": ""})
-        self.assertEqual(r.status_code, 401)
-        self.assertIn("TOTP", r.json()["detail"])
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotEqual(self.client.get("/api/v1/overview").status_code, 401)
 
     def test_lockout_after_repeated_failures(self):
         for _ in range(auth.FAIL_MAX):
@@ -115,6 +124,103 @@ class GuardTest(unittest.TestCase):
         r = self.client.post("/api/v1/auth/login", json=body)
         self.assertEqual(r.status_code, 401)
         self.assertIn("用过", r.json()["detail"])
+
+
+class ConfigApiTest(unittest.TestCase):
+    """设置页：设/改/关口令，库优先于 env。与云端同构。"""
+
+    @classmethod
+    def setUpClass(cls):
+        store.init_db()
+        cls.client = TestClient(app)
+
+    def setUp(self):
+        self.client.cookies.clear()
+        _clear_db()
+        config.ADMIN_PASSWORD = ""
+        config.ADMIN_TOTP = ""
+        config.ADMIN_TOKEN = ""
+        auth.reset_lockout()
+
+    def tearDown(self):
+        _clear_db()
+        config.ADMIN_PASSWORD = ""
+        config.ADMIN_TOTP = ""
+        config.ADMIN_TOKEN = ""
+        auth.reset_lockout()
+
+    def test_enable_then_require_login(self):
+        r = self.client.put("/api/v1/auth/config", json={"password": "longenough"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["required"])
+        self.assertNotIn(self.client.get("/api/v1/overview").status_code, (401, 403))
+        self.client.cookies.clear()
+        self.assertEqual(self.client.get("/api/v1/overview").status_code, 401)
+        r = self.client.post("/api/v1/auth/login",
+                             json={"password": "longenough", "code": ""})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_db_beats_env(self):
+        config.ADMIN_PASSWORD = "env-password"
+        # env 生效时控制台要先登录，设置页才进得去
+        self.assertEqual(self.client.post(
+            "/api/v1/auth/login", json={"password": "env-password"}).status_code, 200)
+        r = self.client.put("/api/v1/auth/config",
+                            json={"current": "env-password", "password": "db-password"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.client.cookies.clear()
+        self.assertEqual(self.client.post(
+            "/api/v1/auth/login", json={"password": "env-password"}).status_code, 401)
+        self.assertEqual(self.client.post(
+            "/api/v1/auth/login", json={"password": "db-password"}).status_code, 200)
+
+    def test_disable_reopens(self):
+        self.client.put("/api/v1/auth/config", json={"password": "longenough"})
+        r = self.client.put("/api/v1/auth/config",
+                            json={"current": "longenough", "password": ""})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["required"])
+        self.client.cookies.clear()
+        self.assertNotIn(self.client.get("/api/v1/overview").status_code, (401, 403))
+
+    def test_disable_beats_env(self):
+        config.ADMIN_PASSWORD = "env-password"
+        self.assertEqual(self.client.post(
+            "/api/v1/auth/login", json={"password": "env-password"}).status_code, 200)
+        r = self.client.put("/api/v1/auth/config",
+                            json={"current": "env-password", "password": ""})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.client.cookies.clear()
+        self.assertNotIn(self.client.get("/api/v1/overview").status_code, (401, 403))
+
+    def test_short_password_refused(self):
+        r = self.client.put("/api/v1/auth/config", json={"password": "short"})
+        self.assertEqual(r.status_code, 422)
+
+    def test_wrong_current_refused(self):
+        self.client.put("/api/v1/auth/config", json={"password": "longenough"})
+        r = self.client.put("/api/v1/auth/config",
+                            json={"current": "nope", "password": "another-one"})
+        self.assertEqual(r.status_code, 401)
+
+    def test_change_password_keeps_totp(self):
+        """只改口令、不动动态码时，TOTP 必须保留。"""
+        import time
+        auth.set_credentials("longenough", SECRET)
+        code = auth.totp(SECRET, at=int(time.time()))
+        self.assertEqual(self.client.post(
+            "/api/v1/auth/login", json={"password": "longenough", "code": code}).status_code, 200)
+        r = self.client.put("/api/v1/auth/config",
+                            json={"current": "longenough", "password": "another-one"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["totp"])
+
+    def test_generate_totp(self):
+        r = self.client.get("/api/v1/auth/totp")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(auth.valid_totp(body["secret"]))
+        self.assertTrue(body["uri"].startswith("otpauth://totp/"))
 
 
 if __name__ == "__main__":

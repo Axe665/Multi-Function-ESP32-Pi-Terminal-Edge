@@ -4,6 +4,7 @@ import { api, fmtTime } from '../api'
 import PageLead from '../components/PageLead.vue'
 import KpiRow from '../components/KpiRow.vue'
 import ChartBox from '../components/ChartBox.vue'
+import AdminAuthCard from '../components/AdminAuthCard.vue'
 import { chartTokens, useTheme } from '../lib/theme'
 import { useSnack } from '../components/useSnack'
 
@@ -169,6 +170,7 @@ const cloud = () => [
   </PageLead>
 
   <div class="md-grid">
+    <AdminAuthCard />
     <KpiRow :items="cloud()" />
 
     <section class="md-card span-6">

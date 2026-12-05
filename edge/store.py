@@ -124,6 +124,15 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+-- 管理员凭据（设置页写入）：单行；password_hash 为 NULL 表示「显式关闭登录」，
+-- 与「没有这一行」不同——后者才回落到环境变量。
+CREATE TABLE IF NOT EXISTS auth_config (
+  id            INTEGER PRIMARY KEY CHECK (id = 1),
+  password_hash TEXT,
+  totp_secret   TEXT,
+  updated_at    INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pair_codes (
   code        TEXT PRIMARY KEY,
   device_id   TEXT,
@@ -832,6 +841,24 @@ def mark_sent(report_id: str, error: str | None) -> None:
 
 
 # ---------------------------------------------------------------- 设置
+
+def get_auth_config() -> dict[str, Any] | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT password_hash, totp_secret FROM auth_config WHERE id = 1").fetchone()
+    return dict(row) if row else None
+
+
+def set_auth_config(password_hash: str | None, totp_secret: str | None) -> None:
+    """写入单行凭据；两个都传 None 就是「保持开放」的墓碑行。"""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO auth_config(id, password_hash, totp_secret, updated_at) "
+            "VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "password_hash=excluded.password_hash, totp_secret=excluded.totp_secret, "
+            "updated_at=excluded.updated_at",
+            (password_hash, totp_secret, now_ms()))
+
 
 def get_settings() -> dict[str, Any]:
     defaults = {
