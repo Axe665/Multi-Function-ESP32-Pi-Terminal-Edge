@@ -40,6 +40,8 @@ jobs:
           EDGE_DATA_DIR: /tmp/edge-ci
           EDGE_API: http://127.0.0.1:8001
           EDGE_MDNS: "0"
+          # smoke 断言的是有数据的页面：显式开演示，不依赖默认值
+          EDGE_DEMO: "1"
         run: |
           python -m edge.seed
           python -m edge.api_main > /tmp/api.log 2>&1 &

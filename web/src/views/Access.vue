@@ -126,7 +126,8 @@ onMounted(load)
         <h2>证书到期分布</h2>
         <span class="meta">按剩余天数分桶</span>
       </div>
-      <ChartBox :option="certOption" height="140px" label="证书按剩余天数分桶" />
+      <ChartBox :option="certOption" height="140px" label="证书按剩余天数分桶"
+                :empty="!certs.length" empty-text="还没有证书" />
     </section>
 
     <section class="md-card span-6">
@@ -134,7 +135,8 @@ onMounted(load)
         <h2>链路类型</h2>
         <span class="meta">已登记设备</span>
       </div>
-      <ChartBox :option="linkOption" height="140px" label="设备按链路类型统计" />
+      <ChartBox :option="linkOption" height="140px" label="设备按链路类型统计"
+                :empty="!devices.length" empty-text="还没有登记的设备" />
     </section>
 
     <section class="md-card span-7">

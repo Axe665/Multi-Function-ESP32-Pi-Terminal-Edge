@@ -430,6 +430,16 @@ def bump(key: str, n: int = 1) -> None:
         )
 
 
+def set_counter(key: str, value: int) -> None:
+    """覆盖写一个计数（TOTP 时间步防重放用，不能累加）。"""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO counters(key, value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+
 def audit_action(actor: str, action: str, target: str,
                  detail: dict[str, Any] | None = None) -> None:
     """审计动作沿用终端仓的写法：小写点分动作 + 结构化 detail。"""

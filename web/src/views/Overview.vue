@@ -93,6 +93,8 @@ const sub = computed(() => {
 // 1. 链路 24 窗口
 const lanesOption = computed(() => {
   const t = tk.value
+  // 暗色下整块热力用降一档的绿，避免一大片亮绿压过标题；亮色保持原主色
+  const fill = theme.value === 'dark' ? t.soft : t.line
   const lanes = o.value?.lanes || []
   const data = []
   lanes.forEach((lane, y) => {
@@ -106,7 +108,7 @@ const lanesOption = computed(() => {
              axisLine: { show: false }, axisTick: { show: false } },
     yAxis: { type: 'category', data: lanes.map((l) => l.name), axisLabel: { fontSize: 12, color: t.text, interval: 0 },
              axisLine: { show: false }, axisTick: { show: false } },
-    visualMap: { show: false, min: 0, max: 1, inRange: { color: [t.split, t.line] } },
+    visualMap: { show: false, min: 0, max: 1, inRange: { color: [t.split, fill] } },
     series: [{ type: 'heatmap', data, itemStyle: { borderRadius: 2, borderColor: t.border, borderWidth: 1 } }],
   }
 })
@@ -279,7 +281,7 @@ const adviceRows = computed(() => {
         </div>
         <div class="chart-fill">
           <ChartBox :option="lanesOption" height="100%" label="各设备最近 24 个窗口的收取情况"
-                    @click="router.push('/devices')" />
+                    :empty="!(o?.lanes || []).length" empty-text="还没有窗口" @click="router.push('/devices')" />
         </div>
       </section>
 
@@ -338,7 +340,8 @@ const adviceRows = computed(() => {
           <h2>7×24 异常</h2>
           <span class="meta">{{ heat?.label || '—' }} 相对基线 z</span>
         </div>
-        <div class="chart-fill"><ChartBox :option="heatOption" height="100%" label="按星期与小时统计的异常热力" /></div>
+        <div class="chart-fill"><ChartBox :option="heatOption" height="100%" label="按星期与小时统计的异常热力"
+                    :empty="!heat?.cells?.length" empty-text="暂无异常热力" /></div>
       </section>
 
       <section class="md-card span-4 card-d">
@@ -346,7 +349,8 @@ const adviceRows = computed(() => {
           <h2>建议风险分布</h2>
           <span class="meta">最近 100 条</span>
         </div>
-        <div class="chart-fill"><ChartBox :option="riskOption" height="100%" label="建议按风险等级的条数" /></div>
+        <div class="chart-fill"><ChartBox :option="riskOption" height="100%" label="建议按风险等级的条数"
+                    :empty="!advice.length" empty-text="暂无建议" /></div>
       </section>
 
       <section class="md-card span-4 card-d">
@@ -354,7 +358,8 @@ const adviceRows = computed(() => {
           <h2>24h 对比</h2>
           <span class="meta">相对前 24 小时</span>
         </div>
-        <div class="chart-fill"><ChartBox :option="deltaOption" height="100%" label="近 24 小时与前 24 小时对比" /></div>
+        <div class="chart-fill"><ChartBox :option="deltaOption" height="100%" label="近 24 小时与前 24 小时对比"
+                    :empty="!(o?.batches_24h || o?.advice_24h)" empty-text="24 小时内没有上报" /></div>
       </section>
 
       <section class="md-card span-12 card-e">
@@ -362,7 +367,8 @@ const adviceRows = computed(() => {
           <h2>指标覆盖</h2>
           <span class="meta">每个指标有几台设备在报</span>
         </div>
-        <div class="chart-fill"><ChartBox :option="coverOption" height="100%" label="每个指标上报的设备数" /></div>
+        <div class="chart-fill"><ChartBox :option="coverOption" height="100%" label="每个指标上报的设备数"
+                    :empty="!devices.length" empty-text="还没有设备" /></div>
       </section>
     </template>
   </div>

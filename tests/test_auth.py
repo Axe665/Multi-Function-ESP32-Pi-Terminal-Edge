@@ -1,0 +1,121 @@
+"""管理员登录：TOTP 向量、会话签名、接口门禁。与云端 tests/test_auth.py 同构。"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+_TMP = tempfile.mkdtemp(prefix="edge-auth-")
+os.environ.setdefault("EDGE_DATA_DIR", _TMP)
+os.environ.setdefault("EDGE_DB", os.path.join(_TMP, "edge.db"))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from edge import auth, config, store  # noqa: E402
+from edge.main import app  # noqa: E402
+
+SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # RFC 6238 的测试密钥
+
+
+class TotpTest(unittest.TestCase):
+    def test_rfc_vector(self):
+        # RFC 6238 附录 B：T=59，SHA1，8 位 → 94287082
+        self.assertEqual(auth.totp(SECRET, at=59, digits=8), "94287082")
+        self.assertEqual(auth.totp(SECRET, at=59), "287082")
+
+    def test_window_tolerance(self):
+        code = auth.totp(SECRET, at=1000)
+        self.assertTrue(auth.verify_totp(SECRET, code, at=1000))
+        self.assertTrue(auth.verify_totp(SECRET, code, at=1000 + 30))
+        self.assertFalse(auth.verify_totp(SECRET, code, at=1000 + 120))
+        self.assertFalse(auth.verify_totp(SECRET, "000000", at=1000))
+
+
+class SessionTest(unittest.TestCase):
+    def test_sign_and_verify(self):
+        token = auth.issue_session()
+        self.assertTrue(auth.check_session(token))
+        self.assertFalse(auth.check_session(token[:-1] + ("0" if token[-1] != "0" else "1")))
+        self.assertFalse(auth.check_session(None))
+        self.assertFalse(auth.check_session("garbage"))
+
+    def test_expired_session_rejected(self):
+        import time
+        self.assertFalse(auth.check_session(auth.issue_session(int(time.time()) - 999999)))
+
+
+class GuardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        store.init_db()
+        cls.client = TestClient(app)
+
+    def setUp(self):
+        self.client.cookies.clear()
+        config.ADMIN_PASSWORD = "correct horse"
+        config.ADMIN_TOTP = SECRET
+        config.ADMIN_TOKEN = ""
+        store.set_counter("admin_totp_step", 0)
+        auth.reset_lockout()
+
+    def tearDown(self):
+        config.ADMIN_PASSWORD = ""
+        config.ADMIN_TOTP = ""
+        config.ADMIN_TOKEN = ""
+        auth.reset_lockout()
+
+    def test_default_open_without_any_credential(self):
+        """边是单机设备：没配口令/令牌时保持开放，不因为加了登录页就锁死。"""
+        config.ADMIN_PASSWORD = ""
+        config.ADMIN_TOTP = ""
+        r = self.client.get("/api/v1/overview")
+        self.assertNotIn(r.status_code, (401, 403))
+
+    def test_protected_without_session(self):
+        r = self.client.get("/api/v1/overview")
+        self.assertEqual(r.status_code, 401)
+
+    def test_login_then_access(self):
+        import time
+        code = auth.totp(SECRET, at=int(time.time()))
+        r = self.client.post("/api/v1/auth/login", json={"password": "correct horse", "code": code})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn(auth.COOKIE, r.cookies)
+        r = self.client.get("/api/v1/overview")
+        self.assertNotIn(r.status_code, (401, 403))
+
+    def test_wrong_password(self):
+        r = self.client.post("/api/v1/auth/login", json={"password": "x", "code": "000000"})
+        self.assertEqual(r.status_code, 401)
+
+    def test_password_only_is_rejected(self):
+        config.ADMIN_TOTP = ""
+        r = self.client.post("/api/v1/auth/login",
+                             json={"password": "correct horse", "code": ""})
+        self.assertEqual(r.status_code, 401)
+        self.assertIn("TOTP", r.json()["detail"])
+
+    def test_lockout_after_repeated_failures(self):
+        for _ in range(auth.FAIL_MAX):
+            self.client.post("/api/v1/auth/login", json={"password": "x", "code": "000000"})
+        r = self.client.post("/api/v1/auth/login",
+                             json={"password": "correct horse", "code": "000000"})
+        self.assertEqual(r.status_code, 429, r.text)
+
+    def test_same_totp_code_cannot_be_replayed(self):
+        import time
+        code = auth.totp(SECRET, at=int(time.time()))
+        body = {"password": "correct horse", "code": code}
+        self.assertEqual(self.client.post("/api/v1/auth/login", json=body).status_code, 200)
+        self.client.cookies.clear()
+        r = self.client.post("/api/v1/auth/login", json=body)
+        self.assertEqual(r.status_code, 401)
+        self.assertIn("用过", r.json()["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

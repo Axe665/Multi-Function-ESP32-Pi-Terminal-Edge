@@ -3,8 +3,10 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { routes } from './router'
 import { useTheme } from './lib/theme'
+import { auth, checkAuth, logout } from './lib/auth'
 import BrandMark from './components/BrandMark.vue'
 import Icon from './components/Icon.vue'
+import LoginCard from './components/LoginCard.vue'
 
 const route = useRoute()
 const { theme, toggleTheme } = useTheme()
@@ -19,15 +21,23 @@ const title = computed(() => route.meta?.title ?? '')
 // 演示模式提示：数据由 mock 生成（文档 §8.5）
 const demo = ref(false)
 onMounted(async () => {
+  await checkAuth()
+  if (auth.value.required && !auth.value.authed) return
   try {
     const r = await fetch('/api/v1/health')
     if (r.ok) demo.value = Boolean((await r.json()).demo)
   } catch { /* 自检不可达时不挂提示 */ }
 })
+
+async function doLogout() {
+  await logout()
+  window.location.reload()
+}
 </script>
 
 <template>
-  <div class="shell">
+  <LoginCard v-if="auth.required && !auth.authed" variant="edge" />
+  <div v-else class="shell">
     <nav class="rail" aria-label="主导航">
       <RouterLink to="/" class="rail-brand" aria-label="Modular Terminal 边节点">
         <BrandMark />
@@ -53,6 +63,15 @@ onMounted(async () => {
         <span v-if="demo" class="md-chip" role="status">演示数据</span>
         <div class="appbar-actions">
           <slot name="appbar"></slot>
+          <button
+            v-if="auth.required"
+            class="md-btn md-btn--icon"
+            aria-label="退出登录"
+            title="退出登录"
+            @click="doLogout"
+          >
+            <Icon name="logout" :size="24" />
+          </button>
           <button
             class="md-btn md-btn--icon theme-toggle"
             :aria-label="theme === 'dark' ? '切到亮色' : '切到暗色'"

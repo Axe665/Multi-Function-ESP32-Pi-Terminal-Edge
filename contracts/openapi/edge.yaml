@@ -4,11 +4,78 @@ info:
   description: 边节点查询与管理 API（文档 §5.5）。由实现导出，勿手改。
   version: 1.0.0
 paths:
+  /api/v1/auth/state:
+    get:
+      summary: Auth State
+      operationId: auth_state_api_v1_auth_state_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Auth State Api V1 Auth State Get
+  /api/v1/auth/login:
+    post:
+      summary: Auth Login
+      operationId: auth_login_api_v1_auth_login_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              additionalProperties: true
+              type: object
+              title: Body
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Auth Login Api V1 Auth Login Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/auth/logout:
+    post:
+      summary: Auth Logout
+      operationId: auth_logout_api_v1_auth_logout_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Auth Logout Api V1 Auth Logout Post
   /api/v1/ingest/telemetry:
     post:
       summary: Ingest Telemetry
+      description: 'HTTP 通道的身份来自 X-Device-Id（前置反代按证书 CN 填）。
+
+
+        没有这个头时仍然走共享令牌，但吊销检查照样对 body 里的 device_id 生效
+
+        ——以前吊销只拦 MQTT，设备被吊销后换 HTTP 端口接着写。'
       operationId: ingest_telemetry_api_v1_ingest_telemetry_post
       parameters:
+      - name: x-device-id
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: X-Device-Id
       - name: authorization
         in: header
         required: false
@@ -17,14 +84,6 @@ paths:
           - type: string
           - type: 'null'
           title: Authorization
-      - name: x-forwarded-for
-        in: header
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: X-Forwarded-For
       requestBody:
         required: true
         content:
@@ -116,39 +175,22 @@ paths:
       summary: Pair Redeem
       description: 终端拿配对码 + CSR 换证书。失败次数与锁定在这里生效。
       operationId: pair_redeem_api_v1_pair_redeem_post
-      parameters:
-      - name: authorization
-        in: header
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Authorization
-      - name: x-forwarded-for
-        in: header
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: X-Forwarded-For
       requestBody:
-        required: true
         content:
           application/json:
             schema:
-              type: object
               additionalProperties: true
+              type: object
               title: Body
+        required: true
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                type: object
                 additionalProperties: true
+                type: object
                 title: Response Pair Redeem Api V1 Pair Redeem Post
         '422':
           description: Validation Error
@@ -245,7 +287,12 @@ paths:
   /api/v1/devices/{device_id}/renew:
     post:
       summary: Renew Cert
-      description: 设备到期前拿新证书；旧证书保留到自然过期，避免交接期断链。
+      description: '设备到期前拿新证书；旧证书保留到自然过期，避免交接期断链。
+
+
+        必须管理员调用：历史实现只校验共享摄取令牌，而 device_id 由调用方指定，
+
+        等于拿到令牌就能给任意设备签一张 CN 对得上的证书（§8.4 Spoofing）。'
       operationId: renew_cert_api_v1_devices__device_id__renew_post
       parameters:
       - name: device_id
@@ -262,14 +309,6 @@ paths:
           - type: string
           - type: 'null'
           title: Authorization
-      - name: x-forwarded-for
-        in: header
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: X-Forwarded-For
       requestBody:
         required: true
         content:
@@ -1142,7 +1181,12 @@ paths:
   /api/v1/cloud/config:
     post:
       summary: Set Cloud Config
-      description: 运行时配置云地址/令牌（落盘 data/cloud.json，重启仍生效）。
+      description: '运行时配置云地址/令牌（落盘 data/cloud.json，重启仍生效）。
+
+
+        只收 https：令牌是明文 Bearer，走 http 等于把它发给链路上的任何人。
+
+        内网确实只有 http 的，在前面放一个反代再填反代的 https 地址。'
       operationId: set_cloud_config_api_v1_cloud_config_post
       parameters:
       - name: authorization
@@ -1205,10 +1249,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
-  /api/v1/health:
-    get:
-      summary: Health
-      operationId: health_api_v1_health_get
+  /api/v1/ai/generate:
+    post:
+      summary: Ai Generate
+      description: '端只连边：模型调用由边代理（文档 §0.2 / §4.6.4）。
+
+
+        云端令牌只落在边上，端不该拿到；这里把请求整体转给云的 /ai/reports。'
+      operationId: ai_generate_api_v1_ai_generate_post
       parameters:
       - name: authorization
         in: header
@@ -1218,21 +1266,40 @@ paths:
           - type: string
           - type: 'null'
           title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              title: Body
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-                title: Response Health Api V1 Health Get
+                title: Response Ai Generate Api V1 Ai Generate Post
         '422':
           description: Validation Error
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/health:
+    get:
+      summary: Health
+      operationId: health_api_v1_health_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Health Api V1 Health Get
   /api/v1/settings:
     get:
       summary: Get Settings
@@ -1318,44 +1385,6 @@ paths:
                 type: object
                 additionalProperties: true
                 title: Response Privacy Api V1 Privacy Get
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
-  /api/v1/ai/generate:
-    post:
-      summary: Ai Generate
-      description: '端只连边：模型调用由边代理（文档 §0.2 / §4.6.4）。
-
-
-        云端令牌只落在边上，端不该拿到；这里把请求整体转给云的 /ai/reports。'
-      operationId: ai_generate_api_v1_ai_generate_post
-      parameters:
-      - name: authorization
-        in: header
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Authorization
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-              title: Body
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema:
-                title: Response Ai Generate Api V1 Ai Generate Post
         '422':
           description: Validation Error
           content:
