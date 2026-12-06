@@ -14,8 +14,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from . import (analysis, auth, catalog, cloudpush, config, ingest, mdns,
-               models, mqtt, scheduler, security, sim, store)
+from . import (advice as advice_proxy, analysis, auth, catalog, cloudpush,
+               config, ingest, mdns, models, mqtt, scheduler, security, sim,
+               store)
 
 router = APIRouter(prefix="/api/v1")
 
@@ -36,17 +37,21 @@ def _model_name(name: str) -> str:
 
 
 def admin_guard(request: Request, authorization: str | None = Header(default=None)) -> None:
-    """放行顺序：Bearer 令牌 → 登录会话 → 未配置任何凭据（本机默认开放）。
+    """放行顺序：登录会话 → Bearer 令牌 → 未配置任何凭据（本机默认开放）。
 
     和云不同：云端什么都没配时默认 403；边是单机设备，保持改造前的开放语义，
-    配了 EDGE_ADMIN_TOKEN 或 EDGE_ADMIN_PASSWORD 才开始拦。
+    配了口令或令牌才开始拦。
+
+    会话先判：#34 之后网页只带会话 cookie，不再发 Bearer。老 .env 里遗留的
+    EDGE_ADMIN_TOKEN 若先落到「需要管理员令牌」分支，会把整页管理请求 401，
+    连登录后也一样 —— 令牌现在只是 API 客户端的旁路，不再决定网页能不能进。
     """
+    if auth.check_session(request.cookies.get(auth.COOKIE)):
+        return
     if config.ADMIN_TOKEN and authorization and secrets.compare_digest(
             authorization, f"Bearer {config.ADMIN_TOKEN}"):
         return
     if auth.required():
-        if auth.check_session(request.cookies.get(auth.COOKIE)):
-            return
         raise HTTPException(401, "需要登录")
     if config.ADMIN_TOKEN:
         raise HTTPException(401, "需要管理员令牌")
@@ -198,8 +203,10 @@ def discovery() -> dict[str, Any]:
 
 @router.post("/devices/{device_id}/pair", dependencies=admin)
 def pair(device_id: str) -> dict[str, Any]:
-    if not store.device(device_id):
-        raise HTTPException(404, "设备不存在")
+    # 配对码是发给「还没注册」的设备的：第一次见到就登记，不要求它先出现在
+    # devices 表里。清库后从 mDNS 发现列表里选一台新设备，也能直接生成码。
+    # paired=False：还没换证，界面上应显示「待配对」。
+    store.ensure_device(device_id, paired=False)
     code = security.new_pair_code(device_id)
     return {"device_id": device_id, "code": code, "ttl_s": 600}
 
@@ -252,8 +259,9 @@ def wifi_config(device_id: str, body: dict[str, Any]) -> dict[str, Any]:
 
     PSK 只在这次请求里出现：不落库、不进日志、审计只记设备与 SSID 长度。
     """
-    if not store.device(device_id):
-        raise HTTPException(404, "设备不存在")
+    # 无头设备配网时可能还没上报过任何数据：第一次见到就登记，
+    # 否则「先配对、再配 WiFi」的顺序也被 404 挡住。
+    store.ensure_device(device_id, paired=False)
     ssid = str(body.get("ssid") or "")
     psk = str(body.get("psk") or "")
     country = str(body.get("country") or "CN").upper()[:2]
@@ -721,3 +729,117 @@ def privacy() -> dict[str, Any]:
         "fields_allowed": ["mean", "slope", "z", "n", "k", "window"],
         "fields_stripped": ["min", "max", "subject", "user_id", "values"],
     }
+
+
+# ---------------------------------------------------------------- L1-out 建议代理
+#
+# 方案 §4.3-3 / §4.5：端把脱敏趋势经 34007 通道发到边的 HTTPS 入口，边再转给
+# 云的本地模型。边自己不做文案生成，只负责鉴权、契约校验和状态码转换 ——
+# 端看到非 2xx 就回退到自己的规则模板。
+#
+# 只认 mTLS：这段代码同时挂在 8001（明文）和 8443（mTLS）上，所以必须靠
+# 「有没有客户端证书」区分。否则内网任何人都能借边的嘴把云端模型额度打满。
+
+MODEL_SCHEMA = "orpi.model.request.v1"
+
+# 配对流程拼出来的地址是 https://<edge>/v1/model/trend（EdgePairing.cpp:71），
+# 没有 /api 前缀。两套路径都指向同一个实现，省得端侧配置非要改。
+legacy_router = APIRouter()
+
+
+def _walk_keys(node: Any):
+    """递归收集 JSON 里出现过的所有键名，用来匹配 RAW_KEYS。"""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key
+            yield from _walk_keys(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_keys(item)
+
+
+def _client_identity(request: Request) -> str:
+    """返回 mTLS 客户端身份；拿不到主体时返回 "mtls"。
+
+    两个事实决定了这里的写法：
+    1. uvicorn 0.54 不把 ssl_object/peercert 放进 ASGI scope，应用层拿不到
+       证书主体；如果前置了 TLS 代理（云侧 Caddy 那样），CN 从
+       X-Client-CN 头带进来。
+    2. 但 `--ssl-cert-reqs 2` 已让 OpenSSL 强制验过客户端证书 ——
+       所以 `scheme == "https"` 就意味着「证书存在且由 edge-ca 签发」。
+
+    顺序不能反：明文入口（8001）一律拒绝，且**不信**任何 X-Client-CN，
+    否则内网谁都能加个头冒充设备。
+    """
+    if request.url.scheme != "https":
+        return ""
+    cn = request.headers.get("x-client-cn", "").strip()
+    if cn:
+        match = re.search(r"CN=([^,]+)", cn)
+        if match:
+            return match.group(1).strip()
+        return cn[:64]
+    return "mtls"
+
+
+def _model_advice_impl(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    device_id = _client_identity(request)
+    if not device_id:
+        raise HTTPException(401, {
+            "code": "MTLS_REQUIRED",
+            "message": "该端点只接受 mTLS 客户端证书（文档 §5.7），明文入口不转发",
+        })
+    # §4.6-3：原始字段必须显式拦掉并给出专门错误码。只靠 pydantic 的
+    # extra=forbid 会退化成笼统的 SCHEMA_INVALID，运维分不清「格式写错」和
+    # 「有人在往外发 min/max」——后者是隐私事故，必须一眼能看出来。
+    raw_hits = sorted(models.RAW_KEYS & set(_walk_keys(body)))
+    if raw_hits:
+        raise HTTPException(422, {
+            "code": "RAW_PAYLOAD_REJECTED",
+            "message": "L1-out 不允许出现原始字段",
+            "fields": raw_hits[:5],
+        })
+    # extra=forbid：其余未知字段仍然按 schema 校验拒绝
+    try:
+        req = models.ModelRequest.model_validate(body)
+    except ValidationError as e:
+        raise HTTPException(422, {
+            "code": "SCHEMA_INVALID",
+            "errors": e.errors(include_url=False, include_context=False)[:5],
+        })
+
+    out = advice_proxy.generate(req.model_dump(by_alias=True))
+    if not out.get("ok"):
+        status = {
+            "l1_refused": 409,       # 云端是公有 API 模式，按 §6.3 不接 L1
+            "rejected": 422,
+            "invalid_payload": 422,
+            "model_fallback": 503,   # 模型不可用或文案没过校验
+            "unreachable": 503,
+            "not_configured": 503,
+            "bad_response": 502,
+        }.get(out.get("status", ""), 502)
+        raise HTTPException(status, {
+            "code": str(out.get("status", "error")).upper(),
+            "message": str(out.get("detail", ""))[:200],
+        })
+    return {
+        "schema": "orpi.advice.v1",
+        "items": out["items"],
+        "source": "api",
+        "model": out.get("model", ""),
+        "device_id": device_id,
+        "request_id": req.request_id,
+    }
+
+
+@router.post("/model/advice")
+def model_advice(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    """端 → 边 → 云 的 L1-out 单条建议（方案 §4.5 model API）。"""
+    return _model_advice_impl(body, request)
+
+
+@legacy_router.post("/v1/model/trend")
+def model_trend(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    """`EdgePairing::pairedEndpoint()` 拼出来的路径，语义同上。"""
+    return _model_advice_impl(body, request)

@@ -1,0 +1,13 @@
+[Unit]
+Description=边节点 HTTPS 建议入口（8443，mTLS 客户端证书）
+After=edge-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+ExecStart=/bin/bash @ROOT@/scripts/run_model_https.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

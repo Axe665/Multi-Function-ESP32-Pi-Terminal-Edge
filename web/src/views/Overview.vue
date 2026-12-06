@@ -81,7 +81,8 @@ const headline = computed(() => {
   }
   if (s.level === 'notice') return `${s.notice} 条异常待确认`
   const handled = (s.acked || 0) + (s.muted || 0)
-  return `${v.devices_online}/${v.devices_total} 台在线，${handled ? `${handled} 条已处理` : '没有待处理异常'}`
+  const idle = v.devices_connected ? `（${v.devices_connected} 台已连接 · 暂无数据）` : ''
+  return `${v.devices_online}/${v.devices_total} 台在线${idle}，${handled ? `${handled} 条已处理` : '没有待处理异常'}`
 })
 
 const sub = computed(() => {
@@ -267,7 +268,7 @@ const adviceRows = computed(() => {
         <span class="meta">{{ o.reason }}</span>
       </div>
       <p class="md-muted">
-        当前 {{ o.devices_online }}/{{ o.devices_total }} 台在线，告警 {{ o.status?.critical }} 条严重、
+        当前 {{ o.devices_online }}/{{ o.devices_total }} 台在线{{ o.devices_connected ? `（${o.devices_connected} 台已连接 · 暂无数据）` : '' }}，告警 {{ o.status?.critical }} 条严重、
         {{ o.status?.notice }} 条待确认。开启群体分析后才会显示分设备的走势与聚合。
       </p>
       <RouterLink class="md-btn md-btn--tonal" to="/settings">去设置里开启群体分析</RouterLink>

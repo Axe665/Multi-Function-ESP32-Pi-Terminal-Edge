@@ -7,6 +7,7 @@ import { auth, checkAuth, logout } from './lib/auth'
 import BrandMark from './components/BrandMark.vue'
 import Icon from './components/Icon.vue'
 import LoginCard from './components/LoginCard.vue'
+import Snackbar from './components/Snackbar.vue'
 
 const route = useRoute()
 const { theme, toggleTheme } = useTheme()
@@ -92,6 +93,8 @@ async function doLogout() {
       <main class="content" tabindex="-1">
         <RouterView />
       </main>
+
+      <Snackbar />
     </div>
   </div>
 </template>

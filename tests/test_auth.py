@@ -83,6 +83,35 @@ class GuardTest(unittest.TestCase):
         r = self.client.get("/api/v1/overview")
         self.assertNotIn(r.status_code, (401, 403))
 
+    def test_legacy_admin_token_does_not_lock_out_web(self):
+        """老 .env 留着 EDGE_ADMIN_TOKEN：网页登录后必须能进，不再整页 401。"""
+        config.ADMIN_PASSWORD = ""
+        config.ADMIN_TOTP = ""
+        config.ADMIN_TOKEN = "legacy-token"
+        r = self.client.post("/api/v1/auth/login", json={"password": "", "code": ""})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn(self.client.get("/api/v1/overview").status_code, (401, 403))
+
+    def test_legacy_admin_token_still_gates_bearer_clients(self):
+        """令牌还在时，没会话也没 Bearer 的 API 调用照旧 401。"""
+        config.ADMIN_PASSWORD = ""
+        config.ADMIN_TOTP = ""
+        config.ADMIN_TOKEN = "legacy-token"
+        self.client.cookies.clear()
+        self.assertEqual(self.client.get("/api/v1/overview").status_code, 401)
+        r = self.client.get("/api/v1/overview",
+                            headers={"Authorization": "Bearer legacy-token"})
+        self.assertNotIn(r.status_code, (401, 403))
+
+    def test_session_cannot_be_forged_with_empty_key(self):
+        """只配令牌时不能用空密钥自签会话绕过授权。"""
+        import hashlib
+        import hmac
+        config.ADMIN_TOKEN = "legacy-token"
+        raw = "eyJzdWIiOiJhZG1pbiIsImV4cCI6OTk5OTk5OTk5OX0"
+        sig = hmac.new(b"", raw.encode(), hashlib.sha256).hexdigest()[:32]
+        self.assertFalse(auth.check_session(f"{raw}.{sig}"))
+
     def test_protected_without_session(self):
         r = self.client.get("/api/v1/overview")
         self.assertEqual(r.status_code, 401)
