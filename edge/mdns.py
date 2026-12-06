@@ -265,14 +265,50 @@ class Mdns:
 
 
 def _lan_ip() -> str:
-    """取默认路由的出口地址；取不到就退回回环。
+    """选一个设备真正连得上的局域网地址。
 
-    多网卡/代理环境（默认路由走 tun 时）用 EDGE_LAN_IP 覆盖，
-    否则广播出去的地址对局域网里的终端不可达。
+    顺序：EDGE_LAN_IP 显式覆盖 → 自动挑私有网段 → 默认路由出口 → 回环。
+
+    旧实现只取「默认路由的出口地址」，在 Clash/VPN TUN 模式下拿到的是
+    198.18.0.1 这类虚拟地址 —— mDNS 把它广播出去，设备照着连必然失败
+    （实测：Pi 上 `avahi-browse` 解析出的 address 就是 198.18.0.1）。
+    现在优先挑 RFC1918 私有地址并显式排除 TUN 网段，默认路由只做兜底。
     """
+    import ipaddress
+    import subprocess
+
     override = os.environ.get("EDGE_LAN_IP", "").strip()
     if override:
         return override
+
+    # 198.18.0.0/15 覆盖 198.18.x 与 198.19.x：Clash/Meta 的 TUN 默认网段
+    tun_ranges = (ipaddress.ip_network("198.18.0.0/15"),)
+    best = ""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"],
+                             capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for line in out.splitlines():
+        parts = line.split()
+        if "inet" not in parts:
+            continue
+        addr = parts[parts.index("inet") + 1].split("/")[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if any(ip in net for net in tun_ranges):
+            continue
+        if not ip.is_private or ip.is_loopback or ip.is_link_local:
+            continue
+        # 实验/家庭网络最常见的是 192.168.x，优先用它
+        if addr.startswith("192.168."):
+            return addr
+        best = best or addr
+    if best:
+        return best
+
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("192.0.2.1", 9))

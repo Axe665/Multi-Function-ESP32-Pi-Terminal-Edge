@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS devices (
   scene       TEXT NOT NULL,
   cert_fp     TEXT,
   last_seen   INTEGER,
+  last_ingest_at INTEGER,
+  last_status_at INTEGER,
   fw          TEXT,
   modules_json TEXT,
   paired_at   INTEGER,
@@ -269,6 +271,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE outbox SET next_at = created_at WHERE next_at IS NULL")
     if "queue_depth" not in dev_cols:
         conn.execute("ALTER TABLE devices ADD COLUMN queue_depth INTEGER")
+    if "last_ingest_at" not in dev_cols:
+        # 服务端收到消息的时刻。老库没有这列时全部为 NULL，在线判定会回退到
+        # last_seen，行为与加列前一致。
+        conn.execute("ALTER TABLE devices ADD COLUMN last_ingest_at INTEGER")
+    if "last_status_at" not in dev_cols:
+        # 服务端收到 status 心跳的时刻，只用于界面区分「连上了但没数据」。
+        conn.execute("ALTER TABLE devices ADD COLUMN last_status_at INTEGER")
 
 
 # ---------------------------------------------------------------- 设备
@@ -291,21 +300,43 @@ def set_link(device_id: str, link: str) -> None:
         conn.execute("UPDATE devices SET link=? WHERE device_id=?", (link, device_id))
 
 
-def ensure_device(device_id: str) -> None:
-    """第一次见到的设备就登记，模块与场景留空，等 status 主题补。"""
+def ensure_device(device_id: str, paired: bool = True) -> None:
+    """第一次见到的设备就登记，模块与场景留空，等 status 主题补。
+
+    paired=False 用于「还没换证、只是先给它发配对码」的设备：登记了但不算已配对。
+    """
     with connect() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO devices(device_id, name, scene, modules_json, last_seen, paired_at) "
             "VALUES(?,?,?,?,NULL,?)",
-            (device_id, device_id, "unknown", "[]", now_ms()))
+            (device_id, device_id, "unknown", "[]", now_ms() if paired else None))
+
+
+def touch_status(device_id: str) -> None:
+    """记下「最近一次收到 status 心跳」的服务端时刻。
+
+    只用于界面区分「连上了但还没有数据」和「彻底没动静」，**不参与在线判定**：
+    status 是 retained 的，设备断电后 broker 还会补发最后一条，拿它算在线
+    就等于让死设备永远在线。真正判在线的是 ingest 写下的 last_ingest_at。
+    """
+    with connect() as conn:
+        conn.execute("UPDATE devices SET last_status_at=? WHERE device_id=?",
+                     (now_ms(), device_id))
 
 
 def touch_device(device_id: str, ts: int) -> None:
     # 补传旧窗口时 ts 比当前 last_seen 还早：直接覆盖会把在线设备打回离线
+    #
+    # last_ingest_at 单独记「服务端收到消息的时刻」：端没有 RTC/NTP 时时钟会
+    # 慢几个小时（树莓派实测慢 18h），它上报的 window.to 也就跟着旧，只用
+    # last_seen 判在线会把一台正在上报的设备一直显示成离线。
+    # last_seen 仍是端视角，回答的是「最后一条数据是什么时候的」。
+    now = now_ms()
     with connect() as conn:
         conn.execute(
-            "UPDATE devices SET last_seen=MAX(COALESCE(last_seen, 0), ?) WHERE device_id=?",
-            (ts, device_id))
+            "UPDATE devices SET last_seen=MAX(COALESCE(last_seen, 0), ?), "
+            "last_ingest_at=? WHERE device_id=?",
+            (ts, now, device_id))
 
 
 def devices() -> list[dict[str, Any]]:
@@ -316,7 +347,17 @@ def devices() -> list[dict[str, Any]]:
         d = dict(r)
         d["modules"] = json.loads(d.pop("modules_json") or "[]")
         d["link"] = d.get("link") or "unknown"
-        d["online"] = bool(d["last_seen"]) and now_ms() - d["last_seen"] < 3 * config.WINDOW_MS
+        seen = d.get("last_ingest_at") or d["last_seen"]
+        d["online"] = bool(seen) and now_ms() - seen < 3 * config.WINDOW_MS
+        # 三态：online（有数据）；connected（收到过心跳但没数据，常见于端刚上线、
+        # 模块还没产出测量值）；offline。窗口按心跳间隔（5 分钟）放宽到 30 分钟。
+        hb = d.get("last_status_at")
+        if d["online"]:
+            d["link_state"] = "online"
+        elif hb and now_ms() - hb < 6 * config.WINDOW_MS:
+            d["link_state"] = "connected"
+        else:
+            d["link_state"] = "offline"
         out.append(d)
     return out
 

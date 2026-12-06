@@ -125,7 +125,12 @@ def issue(device_id: str, csr_pem: str) -> dict[str, Any]:
                VALUES(?,?,?,?,?)""",
             (serial, device_id, pubkey_fp, store.now_ms(),
              int(cert.not_valid_after_utc.timestamp() * 1000)))
-        conn.execute("UPDATE devices SET cert_fp=? WHERE device_id=?", (pubkey_fp, device_id))
+        # 签发成功即配对完成：界面的「待配对 / 0 接入」判的是 devices.paired_at，
+        # 之前这里只写 cert_fp，导致终端已经换到证书、边却永远显示待配对。
+        # COALESCE 保留第一次配对时间，续期不刷新它。
+        conn.execute(
+            "UPDATE devices SET cert_fp=?, paired_at=COALESCE(paired_at, ?) WHERE device_id=?",
+            (pubkey_fp, store.now_ms(), device_id))
     return {"cert_pem": pem, "serial": serial, "device_id": device_id,
             "expires_at": int(cert.not_valid_after_utc.timestamp() * 1000),
             "pubkey_fp": pubkey_fp}

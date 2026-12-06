@@ -255,6 +255,7 @@ def insufficient() -> dict[str, Any]:
         "reason": "群体分析已关闭，只保留在线与健康计数",
         "devices_total": len(devs),
         "devices_online": sum(1 for d in devs if d["online"]),
+        "devices_connected": sum(1 for d in devs if d.get("link_state") == "connected"),
         "lanes": [],
         "findings": [],
         "k_min": 0,
@@ -265,6 +266,7 @@ def overview() -> dict[str, Any]:
     now = store.now_ms()
     devs = store.devices()
     online = sum(1 for d in devs if d["online"])
+    connected = sum(1 for d in devs if d.get("link_state") == "connected")
     day_ago = now - 24 * 3_600_000
     with store.connect() as conn:
         batches_24h = conn.execute(
@@ -341,6 +343,7 @@ def overview() -> dict[str, Any]:
         "edge_id": config.EDGE_ID, "edge_name": config.EDGE_NAME,
         "demo": config.DEMO, "generated_at": now,
         "devices_total": len(devs), "devices_online": online,
+        "devices_connected": connected,
         "batches_24h": batches_24h, "advice_24h": advice_24h, "alerts_24h": alerts,
         "batches_prev_24h": batches_prev, "advice_prev_24h": advice_prev,
         "suppressed_buckets": c.get("suppressed_buckets", 0),

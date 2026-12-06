@@ -21,6 +21,13 @@ onMounted(async () => {
 
 const linkLabel = { wifi: 'Wi-Fi', ethernet: '有线', offline: '离线', unknown: '未知' }
 const allOnline = computed(() => devs.value.length > 0 && devs.value.every((d) => d.online))
+// link_state 是边给的三态：online 有数据 / connected 只有心跳 / offline 没动静。
+// 单独数一遍是为了在汇总里说清楚「连着但没数据」，而不是笼统算成离线。
+const connected = computed(() => devs.value.filter((d) => d.link_state === 'connected').length)
+const stateLabel = (d) => (d.link_state === 'online' ? '在线'
+  : d.link_state === 'connected' ? '已连接 · 暂无数据' : '离线')
+const stateClass = (d) => (d.link_state === 'online' ? 'sev--ok'
+  : d.link_state === 'connected' ? 'sev--notice' : 'sev--critical')
 </script>
 
 <template>
@@ -28,7 +35,7 @@ const allOnline = computed(() => devs.value.length > 0 && devs.value.every((d) =
 
   <PageLead sub="三台终端：一台带屏跑完整 QML，两台无头只上报数据。边只保留聚合，不接收逐条原始记录。">
     <span class="sev" :class="allOnline ? 'sev--ok' : 'sev--notice'">
-      <span class="sev-dot"></span>{{ devs.filter((d) => d.online).length }}/{{ devs.length }} 在线
+      <span class="sev-dot"></span>{{ devs.filter((d) => d.online).length }}/{{ devs.length }} 在线<template v-if="connected">（{{ connected }} 台已连接 · 暂无数据）</template>
     </span>
   </PageLead>
 
@@ -59,8 +66,8 @@ const allOnline = computed(() => devs.value.length > 0 && devs.value.every((d) =
               <span class="md-muted">{{ m.label }}</span>
               <b class="md-num">{{ fmtNum(m.mean, m.decimals) }}{{ m.unit }}</b>
             </span>
-            <span class="sev" :class="d.online ? 'sev--ok' : 'sev--critical'">
-              <span class="sev-dot"></span>{{ d.online ? '在线' : '离线' }}
+            <span class="sev" :class="stateClass(d)">
+              <span class="sev-dot"></span>{{ stateLabel(d) }}
             </span>
             <span class="md-muted last">{{ fmtTime(d.last_seen) }}</span>
             <Icon name="chevron_right" />

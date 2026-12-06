@@ -1,0 +1,15 @@
+[Unit]
+Description=边节点配对口 HTTPS 入口（8444，仅服务端 TLS）
+After=edge-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+# 配对时设备还没有证书，这里不能要 mTLS（全局 CERT_REQUIRED 会死锁），
+# 所以只做服务端 TLS，且只挂 /api/v1/pair/redeem 与 /api/v1/health 两个路由。
+ExecStart=@ROOT@/.venv/bin/python -m uvicorn edge.pair_main:app --host 0.0.0.0 --port 8444 --ssl-keyfile data/https/server.key --ssl-certfile data/https/server.crt --env-file .env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

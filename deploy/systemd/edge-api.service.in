@@ -1,0 +1,17 @@
+[Unit]
+Description=Modular Terminal Edge（边节点 API + 摄取，8001）
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+# 端侧（Pi 上的终端）要连 8001 做摄取与配对，所以这里绑 0.0.0.0。
+# 远端 edge-node 模板绑 127.0.0.1 的注释没有说错：绑 0.0.0.0 之后，
+# 本机没设管理员密码（设置页或 EDGE_ADMIN_PASSWORD）时，同网段任何人都能
+# 配对取码、换证书、改设置。要么在设置页设一次口令，要么只在内网跑。
+ExecStart=@ROOT@/.venv/bin/python -m uvicorn edge.main:app --host 0.0.0.0 --port 8001 --env-file .env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
