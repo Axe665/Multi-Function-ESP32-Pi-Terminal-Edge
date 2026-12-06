@@ -283,6 +283,9 @@ def _lan_ip() -> str:
 
     # 198.18.0.0/15 覆盖 198.18.x 与 198.19.x：Clash/Meta 的 TUN 默认网段
     tun_ranges = (ipaddress.ip_network("198.18.0.0/15"),)
+    # 虚拟网桥上的私有地址设备同样连不上。10.x / 172.16.x 的网里最容易踩：
+    # docker0 是 172.17.0.1，扫到它就广播出去，比默认路由还错。
+    virtual = ("docker", "br-", "veth", "virbr", "tun", "tap", "tailscale", "zt")
     best = ""
     try:
         out = subprocess.run(["ip", "-4", "-o", "addr", "show"],
@@ -291,7 +294,9 @@ def _lan_ip() -> str:
         out = ""
     for line in out.splitlines():
         parts = line.split()
-        if "inet" not in parts:
+        if "inet" not in parts or len(parts) < 2:
+            continue
+        if parts[1].rstrip(":").startswith(virtual):
             continue
         addr = parts[parts.index("inet") + 1].split("/")[0]
         try:

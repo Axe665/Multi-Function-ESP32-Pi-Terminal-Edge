@@ -56,7 +56,7 @@ mDNS 把它广播出去，设备照着连必然失败（在树莓派上用 `avah
 
 ## 验证
 
-- `pytest tests/`：**157 passed**（新增 10 条建议代理用例 + 6 条在线判定用例）
+- `pytest tests/`：**164 passed**（新增 10 条建议代理用例 + 6 条在线判定 + 7 条令牌/mDNS 用例）
 - `python scripts/check_openapi.py`：42 条路由全覆盖
 - `cd web && npm run build`：通过
 - 真机：树莓派 → 边 `8001` 200、`8444` 200；`8443` 无证书握手即拒（000）、
@@ -66,8 +66,13 @@ mDNS 把它广播出去，设备照着连必然失败（在树莓派上用 `avah
 
 ## 需要注意
 
-- `.env` 里的 `EDGE_ADMIN_TOKEN` 要删掉：`#34` 之后管理口是「会话 + 口令」，
-  前端不发 Bearer，留着这个变量会让网页每条请求 401。
-- 8001 绑 `0.0.0.0` 是为了让端连得上，首次部署后建议在设置页设一次管理员口令。
+- `admin_guard()` 改成「会话优先」：`#34` 之后管理口是「会话 + 口令」，前端不发
+  Bearer；老 `.env` 里遗留的 `EDGE_ADMIN_TOKEN` 不会再让网页每条请求 401。
+  令牌仍可当 API 客户端的 Bearer 旁路，只配令牌时会话签名改用令牌做密钥，
+  空密钥伪造 cookie 走不通。
+- 8001 绑 `0.0.0.0` 是为了让端连得上，首次部署后建议在设置页设一次管理员口令；
+  没设时顶栏会有「未设口令」胶囊，`/health` 也会报 `auth_required=false`。
+- `_lan_ip()` 还跳过了 `docker0` / `br-*` / `veth*` 这些虚拟网桥：10.x / 172.16.x
+  的网里 docker0 是 `172.17.0.1`，先扫到它就会广播错地址，和 TUN 是同一类坑。
 - 数据兼容：只新增一张 `auth_config` 表和 `last_ingest_at` / `last_status_at` 两列，
   都是 `CREATE TABLE IF NOT EXISTS` / `ALTER TABLE ADD COLUMN`，旧库直接能开。

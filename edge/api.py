@@ -37,17 +37,21 @@ def _model_name(name: str) -> str:
 
 
 def admin_guard(request: Request, authorization: str | None = Header(default=None)) -> None:
-    """放行顺序：Bearer 令牌 → 登录会话 → 未配置任何凭据（本机默认开放）。
+    """放行顺序：登录会话 → Bearer 令牌 → 未配置任何凭据（本机默认开放）。
 
     和云不同：云端什么都没配时默认 403；边是单机设备，保持改造前的开放语义，
-    配了 EDGE_ADMIN_TOKEN 或 EDGE_ADMIN_PASSWORD 才开始拦。
+    配了口令或令牌才开始拦。
+
+    会话先判：#34 之后网页只带会话 cookie，不再发 Bearer。老 .env 里遗留的
+    EDGE_ADMIN_TOKEN 若先落到「需要管理员令牌」分支，会把整页管理请求 401，
+    连登录后也一样 —— 令牌现在只是 API 客户端的旁路，不再决定网页能不能进。
     """
+    if auth.check_session(request.cookies.get(auth.COOKIE)):
+        return
     if config.ADMIN_TOKEN and authorization and secrets.compare_digest(
             authorization, f"Bearer {config.ADMIN_TOKEN}"):
         return
     if auth.required():
-        if auth.check_session(request.cookies.get(auth.COOKIE)):
-            return
         raise HTTPException(401, "需要登录")
     if config.ADMIN_TOKEN:
         raise HTTPException(401, "需要管理员令牌")

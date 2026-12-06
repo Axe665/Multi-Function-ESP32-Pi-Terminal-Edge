@@ -45,6 +45,52 @@ class Zc:
         return self.info
 
 
+class LanIpTest(unittest.TestCase):
+    """mDNS 广播的地址必须是设备真能连上的那张网卡。"""
+
+    @staticmethod
+    def _lan_ip(text: str) -> str:
+        from unittest import mock
+        out = mock.Mock(stdout=text, returncode=0)
+        old = os.environ.pop("EDGE_LAN_IP", None)
+        try:
+            with mock.patch("subprocess.run", return_value=out):
+                return mdns._lan_ip()
+        finally:
+            if old is not None:
+                os.environ["EDGE_LAN_IP"] = old
+
+    def test_docker_bridge_is_skipped(self):
+        # 10.x 网段 + docker：docker0 的 172.17.0.1 先出现，但不能广播它
+        text = (
+            "1: lo    inet 127.0.0.1/8 scope host lo\n"
+            "3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n"
+            "2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\n"
+        )
+        self.assertEqual(self._lan_ip(text), "10.0.0.5")
+
+    def test_virtual_bridge_does_not_win_with_192_168(self):
+        text = (
+            "3: br-abc123    inet 192.168.100.1/24 scope global br-abc123\n"
+            "2: eth0    inet 10.1.2.3/24 scope global eth0\n"
+        )
+        self.assertEqual(self._lan_ip(text), "10.1.2.3")
+
+    def test_tun_is_excluded(self):
+        text = (
+            "5: tun0    inet 198.18.0.1/15 scope global tun0\n"
+            "2: wlan0    inet 192.168.31.50/24 scope global wlan0\n"
+        )
+        self.assertEqual(self._lan_ip(text), "192.168.31.50")
+
+    def test_env_override_wins(self):
+        os.environ["EDGE_LAN_IP"] = "10.9.9.9"
+        try:
+            self.assertEqual(mdns._lan_ip(), "10.9.9.9")
+        finally:
+            os.environ.pop("EDGE_LAN_IP", None)
+
+
 class CloudPinTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -37,7 +37,7 @@ PR，所以两边都挂、指向同一个实现。
 
 | 文件 | 改动 |
 |---|---|
-| `edge/mdns.py` | `_lan_ip()` 重写：`EDGE_LAN_IP` 优先 → 自动挑私有地址（排除 Clash/VPN 的 `198.18.0.0/15` TUN 网段、优先 `192.168.x`）→ 默认路由兜底 → 回环。旧实现只取默认路由出口，TUN 模式下广播 `198.18.0.1`，设备照着连必然失败（Pi 上 `avahi-browse` 实测过） |
+| `edge/mdns.py` | `_lan_ip()` 重写：`EDGE_LAN_IP` 优先 → 自动挑私有地址（排除 Clash/VPN 的 `198.18.0.0/15` TUN 网段与 `docker0`/`br-*`/`veth*` 虚拟网桥、优先 `192.168.x`）→ 默认路由兜底 → 回环。旧实现只取默认路由出口，TUN 模式下广播 `198.18.0.1`，设备照着连必然失败（Pi 上 `avahi-browse` 实测过）；10.x / 172.16.x 的网里则会把 docker0 的 `172.17.0.1` 广播出去 |
 | `deploy/edge.env.example` | 去掉写死的 `EDGE_LAN_IP=192.168.31.71`，改成注释 + 说明 |
 
 ### 4. 网页
@@ -83,7 +83,7 @@ broker 还会补发最后一条，拿它算在线就是让死设备永远在线�
 
 | 项 | 结果 |
 |---|---|
-| `pytest tests/ -q` | **157 passed**（114.33 s），含新增 10 条建议代理用例与 6 条在线判定用例 |
+| `pytest tests/ -q` | **164 passed**（145.75 s），含新增 10 条建议代理用例、6 条在线判定、3 条遗留令牌会话与 4 条 mDNS 地址选择用例 |
 | `python scripts/check_openapi.py` | `OpenAPI 覆盖全部 42 条路由` |
 | `cd web && npm run build` | 成功，4.82 s；`ChartBox` 分块 1.04 MB（echarts，历史体量，本次未动） |
 | 部署态验收 | 见下节 |
@@ -136,9 +136,10 @@ broker 还会补发最后一条，拿它算在线就是让死设备永远在线�
 
 - `cryptography` / `FastAPI` 版本不变；没有新增 Python 依赖（`httpx` 本来就有）。
 - `data/`、`.env`、`.venv/`、`web/dist/` 都不入库；换机会丢的只有这些，代码不再丢。
-- 远端 `#34` 之后管理口是「会话 + 口令」：`.env` 里的 `EDGE_ADMIN_TOKEN` 要删掉，
-  否则 `admin_guard()` 会硬 401 而前端又不发 Bearer，网页会整页空。
+- `admin_guard()` 改成会话优先：老 `.env` 里遗留的 `EDGE_ADMIN_TOKEN` 不再让网页
+  整页 401；令牌仍可当 Bearer 旁路，只配令牌时会话签名改用令牌做密钥。
 - 8001 绑 `0.0.0.0` 是为了让 Pi 连得上，代价是首次部署后必须在设置页设一次
-  管理员口令，否则同网段任何人都能配对取码、换证书、改设置。
+  管理员口令，否则同网段任何人都能配对取码、换证书、改设置。没设时顶栏有
+  「未设口令」胶囊，`/health` 也会报 `auth_required=false`。
 - 数据兼容：远端只新增 `auth_config` 表（`CREATE TABLE IF NOT EXISTS`），
   `store._migrate()` 会补列，旧库直接能开。

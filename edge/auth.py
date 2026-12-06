@@ -194,7 +194,10 @@ def config_state() -> dict[str, Any]:
 
 def _sign(payload: str) -> str:
     c = _creds() or {}
-    key = (config.SESSION_KEY or c.get("hash") or c.get("plain") or "").encode()
+    # 遗留令牌也当会话密钥：只配了 EDGE_ADMIN_TOKEN 时若退回空密钥，
+    # 任何人都能自己签一个会话 cookie 绕过令牌（admin_guard 现在会话优先）。
+    key = (config.SESSION_KEY or c.get("hash") or c.get("plain")
+           or config.ADMIN_TOKEN or "").encode()
     return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()[:32]
 
 
