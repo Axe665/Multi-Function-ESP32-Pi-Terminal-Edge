@@ -291,13 +291,16 @@ def set_link(device_id: str, link: str) -> None:
         conn.execute("UPDATE devices SET link=? WHERE device_id=?", (link, device_id))
 
 
-def ensure_device(device_id: str) -> None:
-    """第一次见到的设备就登记，模块与场景留空，等 status 主题补。"""
+def ensure_device(device_id: str, paired: bool = True) -> None:
+    """第一次见到的设备就登记，模块与场景留空，等 status 主题补。
+
+    paired=False 用于「还没换证、只是先给它发配对码」的设备：登记了但不算已配对。
+    """
     with connect() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO devices(device_id, name, scene, modules_json, last_seen, paired_at) "
             "VALUES(?,?,?,?,NULL,?)",
-            (device_id, device_id, "unknown", "[]", now_ms()))
+            (device_id, device_id, "unknown", "[]", now_ms() if paired else None))
 
 
 def touch_device(device_id: str, ts: int) -> None:

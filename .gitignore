@@ -20,3 +20,6 @@ deploy/edge.env
 # 服务控制台：进程号、日志、控制台自己的输出
 .run/
 deploy/edge-mqtt.conf
+
+# 部署时手工备份的 .env（含证书路径与令牌），不进库
+.env.bak-*

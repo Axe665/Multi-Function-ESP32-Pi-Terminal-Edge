@@ -29,6 +29,15 @@ DESCRIPTION = """\
 # ingest 只留写入口与健康检查，其余都归 api 服务
 INGEST_PATHS = ("/api/v1/ingest", "/api/v1/health")
 
+# model 角色给 8443 HTTPS 入口用：只挂建议代理与健康检查。
+# 其余路由（含无鉴权的管理查询）一律不在这里出现，避免 mTLS 证书
+# 变成「内网万能钥匙」。
+MODEL_PATHS = ("/api/v1/model", "/api/v1/health")
+
+# pair 角色给 8444 用：配对时设备还没证书，所以这个入口不做 mTLS，
+# 只开「换证」和「探活」两个路由，别的管理接口一律不挂。
+PAIR_PATHS = ("/api/v1/pair", "/api/v1/health")
+
 # 写入口限速：按客户端 IP 每分钟计数（文档 §8.4）。进程内即可，
 # 边是单机单副本，不做分布式桶。
 _hits: dict[tuple[str, str], list[float]] = {}
@@ -147,6 +156,17 @@ def create_app(role: str = "all") -> FastAPI:
         subset.routes = [r for r in api.router.routes
                          if getattr(r, "path", "").startswith(INGEST_PATHS)]
         app.include_router(subset)
+    elif role == "pair":
+        subset = APIRouter()
+        subset.routes = [r for r in api.router.routes
+                         if getattr(r, "path", "").startswith(PAIR_PATHS)]
+        app.include_router(subset)
+    elif role == "model":
+        subset = APIRouter()
+        subset.routes = [r for r in api.router.routes
+                         if getattr(r, "path", "").startswith(MODEL_PATHS)]
+        app.include_router(subset)
+        app.include_router(api.legacy_router)
     elif role == "api":
         # 写入口不在这里：摄取只由 ingest 服务接，避免两个进程同时写库
         subset = APIRouter()
@@ -155,6 +175,7 @@ def create_app(role: str = "all") -> FastAPI:
         app.include_router(subset)
     else:
         app.include_router(api.router)
+        app.include_router(api.legacy_router)
     if role == "all" and config.STATIC.is_dir():
         app.mount("/", StaticFiles(directory=config.STATIC, html=True), name="static")
     return app
