@@ -54,6 +54,32 @@ class OnlineTest(unittest.TestCase):
                 (store.now_ms() - 4 * config.WINDOW_MS,))
         self.assertFalse(store.device("dev-c")["online"])
 
+    def test_status_heartbeat_is_connected_but_not_online(self):
+        """只有 status 心跳时不能算在线：retained 消息会让死设备永远在线。"""
+        store.upsert_device("dev-d", "只有心跳", "lab", "1.0", [])
+        old = store.now_ms() - 4 * config.WINDOW_MS
+        store.touch_device("dev-d", old)
+        with store.connect() as conn:
+            conn.execute("UPDATE devices SET last_ingest_at=? WHERE device_id='dev-d'", (old,))
+        store.touch_status("dev-d")
+        d = store.device("dev-d")
+        self.assertFalse(d["online"])
+        self.assertEqual(d["link_state"], "connected")
+
+    def test_stale_heartbeat_is_offline(self):
+        store.upsert_device("dev-e", "心跳也过期", "lab", "1.0", [])
+        store.touch_status("dev-e")
+        with store.connect() as conn:
+            conn.execute("UPDATE devices SET last_status_at=? WHERE device_id='dev-e'",
+                         (store.now_ms() - 10 * config.WINDOW_MS,))
+        self.assertEqual(store.device("dev-e")["link_state"], "offline")
+
+    def test_online_wins_over_heartbeat(self):
+        store.upsert_device("dev-f", "有数据", "lab", "1.0", [])
+        store.touch_device("dev-f", store.now_ms())
+        store.touch_status("dev-f")
+        self.assertEqual(store.device("dev-f")["link_state"], "online")
+
 
 if __name__ == "__main__":
     unittest.main()

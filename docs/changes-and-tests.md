@@ -55,7 +55,24 @@ PR，所以两边都挂、指向同一个实现。
 | `deploy/systemd/edge-pair-https.service.in` | 新增。8444，仅服务端 TLS |
 | `scripts/install_systemd.sh` | 改为只装上述三件套；配置只认仓库根目录的 `.env`（不再生成 `deploy/edge.env`）；`enable` 之后加 `restart`，否则旧单元换不上新 `ExecStart`。上游的 `edge-node/edge-web/edge-mqtt` 模板保留在 `deploy/systemd/` 但不安装（`edge-node` 绑 127.0.0.1、`edge-web` 跑 vite dev，与端侧链路不兼容） |
 
-### 6. 契约与测试
+### 6. 设备状态三态（在线 / 已连接 / 离线）
+
+配对成功不等于有数据：端配好证书、MQTT 连上、心跳在发，但模块还没产出测量值时，
+页面原来只有「在线/离线」两种说法，看起来像「端根本没连上」。现在分开说：
+
+| 文件 | 改动 |
+|---|---|
+| `edge/store.py` | devices 增加 `last_status_at`；`touch_status()` 记服务端收到 status 的时刻；`devices()` 多返回一个 `link_state` |
+| `edge/mqtt.py` | `_status` 里调用 `store.touch_status()` |
+| `edge/analysis.py` | overview / insufficient 增加 `devices_connected` 计数 |
+| `web/src/views/Devices.vue` | 状态列三态：「在线 / 已连接 · 暂无数据 / 离线」，汇总带上已连接台数 |
+| `web/src/views/Overview.vue` | 「x/y 台在线」后面补「（n 台已连接 · 暂无数据）」 |
+
+**语义没有放宽**：`online` 仍然只按数据上报（`last_ingest_at`）判定。心跳只用于
+`link_state = connected` 这一档提示——因为 status 是 retained 的，设备断电后
+broker 还会补发最后一条，拿它算在线就是让死设备永远在线。
+
+### 7. 契约与测试
 
 | 文件 | 改动 |
 |---|---|
@@ -66,7 +83,7 @@ PR，所以两边都挂、指向同一个实现。
 
 | 项 | 结果 |
 |---|---|
-| `pytest tests/ -q` | **151 passed**（91.32 s），含新增 10 条 |
+| `pytest tests/ -q` | **157 passed**（114.33 s），含新增 10 条建议代理用例与 6 条在线判定用例 |
 | `python scripts/check_openapi.py` | `OpenAPI 覆盖全部 42 条路由` |
 | `cd web && npm run build` | 成功，4.82 s；`ChartBox` 分块 1.04 MB（echarts，历史体量，本次未动） |
 | 部署态验收 | 见下节 |
