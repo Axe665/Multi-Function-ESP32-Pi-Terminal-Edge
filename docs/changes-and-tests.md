@@ -88,7 +88,34 @@ PR，所以两边都挂、指向同一个实现。
 | `POST :8443/v1/model/trend` 带 `min` 字段 | 422 `RAW_PAYLOAD_REJECTED`，`fields=["min"]` |
 | 树莓派 → 边 `:8001` / `:8444` | 200 / 200；Pi 上的终端未重启（按只读口径验收） |
 
-## 四、已知注意
+## 四、端不在线 + 重新配对失败：三层原因（2026-12-06 实机定位）
+
+现象：网页显示端离线；在端上断开边再重新配对，提示「配对失败」。三层叠在一起：
+
+1. **Pi 的出网白名单缺 8444 / 18883**（主因）
+   `orpi-egress.service` 用 `/usr/local/sbin/orpi-net-egress.sh` 给终端所在 cgroup
+   装 nft 规则。Pi 上这份是旧版，只放行 `{443, 8443, 4580}`，其余
+   `reject with tcp reset`（现场 `counter packets 62`）。于是端连 8444（配对）
+   和 18883（MQTT）都在内核里被 RST，Qt 侧只看到 `Connection refused`。
+   终端仓库 `pi_terminal/packaging/net-egress.sh` 已经改成
+   `443, 8443, 8444, 4580, 18883`，但 Pi 上没重装 deb，脚本还是旧的。
+   现场补端口并重启 `orpi-egress` 后，从终端 cgroup 实测：
+   8444 health=200、18883 TCP 通、`redeem` 返回 400（不再是 refused）。
+
+2. **端时钟慢 18 小时 45 分**
+   Pi 没有 RTC，两个校时源都被代理拒绝（日志 `Proxy denied connection`），
+   `date` 停在关机那一刻（Pi 22:29 vs 真实 17:14）。即使 MQTT 连上，上报的
+   `window.to` 也带着同样偏差，而 `devices.online` 原来只看 `last_seen` →
+   一台正在上报的设备会被一直显示成离线。本分支改为记录
+   `last_ingest_at`（服务端收到消息的时刻）并优先用它判定在线。
+
+3. **配对证书被「断开边」删掉了**
+   端上执行断开时删除了 `edge-device.crt` / `edge-device.key`。hypervisor
+   重启后读不到证书，broker 侧报
+   `tlsv13 alert certificate required`（TLS 握手成功，但客户端没发证书）。
+   这一条只能重新配对拿回证书。
+
+## 五、已知注意
 
 - `cryptography` / `FastAPI` 版本不变；没有新增 Python 依赖（`httpx` 本来就有）。
 - `data/`、`.env`、`.venv/`、`web/dist/` 都不入库；换机会丢的只有这些，代码不再丢。
