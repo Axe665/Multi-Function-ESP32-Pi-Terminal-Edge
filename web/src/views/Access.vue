@@ -173,7 +173,7 @@ onMounted(load)
               <div class="md-muted small state-line">
                 {{ d.paired ? (d.link_state === 'online' ? '在线' : d.link_state === 'connected' ? '已连接 · 暂无数据' : '离线') : '未接入' }}
               </div>
-              <button v-if="d.paired" class="md-btn unbind" @click="unbind(d)">解绑</button>
+              <button v-if="d.paired" class="unbind-link" @click="unbind(d)">解绑</button>
             </td>
           </tr>
           <tr v-if="!devices.length"><td colspan="5" class="md-muted">没有发现任何终端。</td></tr>
@@ -276,6 +276,17 @@ onMounted(load)
 </template>
 
 <style scoped>
+.unbind-link {
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--md-error);
+  font: var(--md-label-small);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.unbind-link:hover { opacity: 0.75; }
 .error { color: var(--md-error); max-width: var(--content-max); margin: 0 auto var(--space-3); }
 .steps {
   margin: var(--space-3) 0 0;

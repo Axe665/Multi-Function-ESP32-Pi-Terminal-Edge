@@ -152,8 +152,16 @@ def trend_range(device_id: str, metric: str, start_ms: int, end_ms: int) -> dict
             "points": pts}
 
 
+_FINDING_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_FINDING_TTL_MS = 60_000
+
+
 def finding(device_id: str) -> dict[str, Any] | None:
     """该设备最近 24h 最值得说的一句话。"""
+    now = store.now_ms()
+    hit = _FINDING_CACHE.get(device_id)
+    if hit and now - hit[0] < _FINDING_TTL_MS:
+        return hit[1]
     best = None
     for row in catalog.for_device(device_id):
         t = trend(device_id, row["metric"], 24)
@@ -178,8 +186,10 @@ def finding(device_id: str) -> dict[str, Any] | None:
     else:
         body = "，与 7 天同段基线基本持平"
     text = f"{head}{body}，峰值偏离 {best['z_max']:.1f}σ"
-    return {"text": text, "metric": best["metric"], "delta": d,
-            "label": best["label"], "unit": best["unit"], "pct": best["pct"]}
+    result = {"text": text, "metric": best["metric"], "delta": d,
+              "label": best["label"], "unit": best["unit"], "pct": best["pct"]}
+    _FINDING_CACHE[device_id] = (now, result)
+    return result
 
 
 def build_report() -> dict[str, Any]:
@@ -265,8 +275,10 @@ def insufficient() -> dict[str, Any]:
 def overview() -> dict[str, Any]:
     now = store.now_ms()
     devs = store.devices()
-    online = sum(1 for d in devs if d["online"])
+    # 在线 = 有数据（online）或有心跳（connected）；「有数据」单独用 devices_with_data 暴露。
     connected = sum(1 for d in devs if d.get("link_state") == "connected")
+    online = sum(1 for d in devs if d.get("link_state") in ("online", "connected"))
+    with_data = sum(1 for d in devs if d["online"])
     day_ago = now - 24 * 3_600_000
     with store.connect() as conn:
         batches_24h = conn.execute(
@@ -343,6 +355,7 @@ def overview() -> dict[str, Any]:
         "edge_id": config.EDGE_ID, "edge_name": config.EDGE_NAME,
         "demo": config.DEMO, "generated_at": now,
         "devices_total": len(devs), "devices_online": online,
+        "devices_with_data": with_data,
         "devices_connected": connected,
         "batches_24h": batches_24h, "advice_24h": advice_24h, "alerts_24h": alerts,
         "batches_prev_24h": batches_prev, "advice_prev_24h": advice_prev,
