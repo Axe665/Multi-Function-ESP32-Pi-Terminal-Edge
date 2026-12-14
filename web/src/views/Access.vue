@@ -20,6 +20,23 @@ const { theme } = useTheme()
 const tk = computed(() => chartTokens(theme.value))
 
 const linkLabel = { wifi: 'Wi-Fi', ethernet: '有线', offline: '离线', unknown: '未知' }
+// 端 status 里的 agg.reason：连上了但没数据时，把原因直接写在状态行里，
+// 否则「已连接 · 暂无数据」分不清是 k 不足、样本不足还是还没模块数据。
+const AGG_REASON = {
+  k_too_small: '人数不足',
+  samples_too_small: '样本不足',
+  pending_too_small: '新增样本不足',
+  no_samples: '暂无样本',
+}
+function stateLine(d) {
+  if (!d.paired) return '未接入'
+  if (d.link_state === 'online') return '在线'
+  if (d.link_state === 'awaiting') return '等待心跳'
+  if (d.link_state === 'offline') return '离线'
+  if (d.agg && d.agg.enabled === false) return '已连接 · 暂无数据（聚合已关闭）'
+  const reason = AGG_REASON[d.agg?.reason]
+  return reason ? `已连接 · 暂无数据（${reason}）` : '已连接 · 暂无数据'
+}
 const devices = computed(() => disc.value?.devices || [])
 const paired = computed(() => devices.value.filter((d) => d.paired).length)
 const expiring = computed(() => certs.value.filter((c) => c.expiring).length)
@@ -171,7 +188,7 @@ onMounted(load)
                 {{ d.paired ? '已配对' : '待配对' }}
               </span>
               <div class="md-muted small state-line">
-                {{ d.paired ? (d.link_state === 'online' ? '在线' : d.link_state === 'connected' ? '已连接 · 暂无数据' : '离线') : '未接入' }}
+                {{ stateLine(d) }}
               </div>
               <button v-if="d.paired" class="unbind-link" @click="unbind(d)">解绑</button>
             </td>

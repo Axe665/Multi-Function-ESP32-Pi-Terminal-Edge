@@ -21,13 +21,24 @@ onMounted(async () => {
 
 const linkLabel = { wifi: 'Wi-Fi', ethernet: '有线', offline: '离线', unknown: '未知' }
 const allOnline = computed(() => devs.value.length > 0 && devs.value.every((d) => d.online))
-// link_state 是边给的三态：online 有数据 / connected 只有心跳 / offline 没动静。
+// link_state 是边的四态：online 有数据 / connected 有心跳没数据 /
+// awaiting 刚配对还没等到首条心跳 / offline 心跳丢了。
 // 单独数一遍是为了在汇总里说清楚「连着但没数据」，而不是笼统算成离线。
 const connected = computed(() => devs.value.filter((d) => d.link_state === 'connected').length)
-const stateLabel = (d) => (d.link_state === 'online' ? '在线'
-  : d.link_state === 'connected' ? '已连接 · 暂无数据' : '离线')
+const AGG_REASON = {
+  k_too_small: '人数不足', samples_too_small: '样本不足',
+  pending_too_small: '新增样本不足', no_samples: '暂无样本',
+}
+const stateLabel = (d) => {
+  if (d.link_state === 'online') return '在线'
+  if (d.link_state === 'awaiting') return '等待心跳'
+  if (d.link_state === 'offline') return '离线'
+  if (d.agg && d.agg.enabled === false) return '已连接 · 暂无数据（聚合已关闭）'
+  const reason = AGG_REASON[d.agg?.reason]
+  return reason ? `已连接 · 暂无数据（${reason}）` : '已连接 · 暂无数据'
+}
 const stateClass = (d) => (d.link_state === 'online' ? 'sev--ok'
-  : d.link_state === 'connected' ? 'sev--notice' : 'sev--critical')
+  : d.link_state === 'connected' || d.link_state === 'awaiting' ? 'sev--notice' : 'sev--critical')
 </script>
 
 <template>

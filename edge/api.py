@@ -190,7 +190,9 @@ def discovery() -> dict[str, Any]:
                     "paired": bool(base and base["paired_at"]),
                     "link": base["link"] if base else "unknown",
                     "online": bool(base and base["online"]),
-                    "link_state": base["link_state"] if base else "offline",
+                    # 没登记过的 mDNS 设备还没心跳，是 awaiting 不是离线
+                    "link_state": base["link_state"] if base else "awaiting",
+                    "agg": base["agg"] if base else None,
                     "last_seen": base["last_seen"] if base else None})
     for d in seen.values():
         out.append({
@@ -199,6 +201,7 @@ def discovery() -> dict[str, Any]:
             "fw": d["fw"], "port": 4580, "address": None, "scene": d["scene"],
             "link": d["link"], "paired": bool(d["paired_at"]),
             "online": d["online"], "link_state": d["link_state"],
+            "agg": d.get("agg"),
             "last_seen": d["last_seen"], "source": "registry",
         })
     return {"service": mdns.DEVICE_TYPE, "edge": mdns.mdns.status(), "devices": out}
