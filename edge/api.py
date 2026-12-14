@@ -189,6 +189,8 @@ def discovery() -> dict[str, Any]:
         out.append({**dev, "scene": base["scene"] if base else None,
                     "paired": bool(base and base["paired_at"]),
                     "link": base["link"] if base else "unknown",
+                    "online": bool(base and base["online"]),
+                    "link_state": base["link_state"] if base else "offline",
                     "last_seen": base["last_seen"] if base else None})
     for d in seen.values():
         out.append({
@@ -196,6 +198,7 @@ def discovery() -> dict[str, Any]:
             "device_id": d["device_id"], "model": _model_name(d["name"]),
             "fw": d["fw"], "port": 4580, "address": None, "scene": d["scene"],
             "link": d["link"], "paired": bool(d["paired_at"]),
+            "online": d["online"], "link_state": d["link_state"],
             "last_seen": d["last_seen"], "source": "registry",
         })
     return {"service": mdns.DEVICE_TYPE, "edge": mdns.mdns.status(), "devices": out}

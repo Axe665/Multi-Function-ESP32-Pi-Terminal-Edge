@@ -739,8 +739,13 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
             }
             runs.append(cur)
 
-    # 数据过期本身就是一条严重告警：没有上报比数值漂移更需要处理
+    # 数据过期本身就是一条严重告警：没有上报比数值漂移更需要处理。
+    # connected（有心跳、无数据）不算掉线：端刚上线/还在等模块产出时，
+    # 报「掉线」会误导演示与运维；页面用 devices_connected 显示
+    # 「已连接 · 暂无数据」，只有真正 offline（心跳也没有）才产生 stale。
     for d in devices():
+        if d.get("link_state") == "connected":
+            continue
         # 刚登记的设备 last_seen 还是 NULL，拿 0 去比等于「1970 年起就没上过报」，
         # 一配对就冒 critical。退回配对时间，连它都没有就不报。
         last = d["last_seen"] or d.get("paired_at") or 0

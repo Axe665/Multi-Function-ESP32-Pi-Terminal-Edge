@@ -154,11 +154,14 @@ onMounted(load)
             </td>
             <td>{{ d.model || '—' }}</td>
             <td class="md-mono">{{ d.fw || '—' }}</td>
-            <td>{{ linkLabel[d.link] || '未知' }}</td>
+            <td>{{ d.link === 'wifi' ? 'Wi-Fi' : d.link === 'ethernet' ? '有线' : '未知' }}</td>
             <td>
               <span class="md-chip" :class="d.paired ? 'md-chip--ok' : 'md-chip--warn'">
                 {{ d.paired ? '已配对' : '待配对' }}
               </span>
+              <div class="md-muted small state-line">
+                {{ d.paired ? (d.link_state === 'online' ? '在线' : d.link_state === 'connected' ? '已连接 · 暂无数据' : '离线') : '未接入' }}
+              </div>
             </td>
           </tr>
           <tr v-if="!devices.length"><td colspan="5" class="md-muted">没有发现任何终端。</td></tr>
