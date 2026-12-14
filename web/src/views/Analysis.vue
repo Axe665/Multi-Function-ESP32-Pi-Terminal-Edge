@@ -3,6 +3,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { api, fmtTime } from '../api'
 import PageLead from '../components/PageLead.vue'
 import ChartBox from '../components/ChartBox.vue'
+import EmptyState from '../components/EmptyState.vue'
+import MdSelect from '../components/md/MdSelect.vue'
 import { chartTokens, useTheme } from '../lib/theme'
 import 'echarts-wordcloud'
 
@@ -22,6 +24,15 @@ const tk = computed(() => chartTokens(theme.value))
 const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const hours = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0'))
 const Z_MAX = 2.5
+
+const deviceOptions = computed(() => [
+  { value: 'all', label: '全部设备' },
+  ...devices.value.map((d) => ({ value: d.device_id, label: d.name })),
+])
+const metricOptions = computed(() => [
+  { value: 'all', label: '全部指标' },
+  ...metrics.value.map((m) => ({ value: m.metric, label: m.label })),
+])
 
 async function loadDevices() {
   devices.value = await api('/devices')
@@ -155,7 +166,7 @@ const heatOption = computed(() => {
     yAxis: {
       type: 'category', data: days, splitArea: { show: false },
       axisLine: { lineStyle: { color: tk.value.split } },
-      axisLabel: { color: tk.value.axis },
+      axisLabel: { fontSize: 12, color: tk.value.axis },
     },
     visualMap: {
       min: -Z_MAX, max: Z_MAX, calculable: false, orient: 'horizontal',
@@ -178,7 +189,7 @@ function drillWord(p) {
 
 const wordOption = computed(() => {
   // 在 computed 里取一次 token：color 回调执行时 Vue 已经不再追踪依赖
-  const word = tk.value.word
+  const palette = tk.value.palette
   return {
     tooltip: {
       formatter: (p) => {
@@ -196,11 +207,7 @@ const wordOption = computed(() => {
       textStyle: {
         fontFamily: 'Roboto, Noto Sans SC, sans-serif',
         fontWeight: 500,
-        color: () => {
-          const [s0, s1] = word.sat
-          const [l0, l1] = word.light
-          return `hsl(${112 + Math.random() * 34}, ${s0 + Math.random() * (s1 - s0)}%, ${l0 + Math.random() * (l1 - l0)}%)`
-        },
+        color: () => palette[Math.floor(Math.random() * palette.length)],
       },
       data: words.value.slice(0, 30).map((w) => ({ name: w.word, value: w.score ?? w.count })),
     }],
@@ -209,28 +216,20 @@ const wordOption = computed(() => {
 </script>
 
 <template>
+  <Teleport to="#appbar-actions">
+    <MdSelect v-model="device" class="pick" label="设备" :options="deviceOptions" />
+    <MdSelect v-model="metric" class="pick" label="指标" :options="metricOptions" />
+  </Teleport>
+
   <p v-if="error" class="error">读不到分析数据：{{ error }}</p>
 
-  <PageLead sub="24 h × 7 天时段矩阵按基线偏差着色；异常窗口按设备分行，同一横轴可比。">
-    <label class="md-field pick">
-      <span>设备</span>
-      <select v-model="device">
-        <option value="all">全部设备</option>
-        <option v-for="d in devices" :key="d.device_id" :value="d.device_id">{{ d.name }}</option>
-      </select>
-    </label>
-    <label class="md-field pick">
-      <span>指标</span>
-      <select v-model="metric">
-        <option value="all">全部指标</option>
-        <option v-for="m in metrics" :key="m.metric" :value="m.metric">{{ m.label }}</option>
-      </select>
-    </label>
-  </PageLead>
+  <PageLead sub="24 h × 7 天时段矩阵按基线偏差着色；异常窗口按设备分行，同一横轴可比。" />
 
   <div class="md-grid">
     <section v-if="wordsOff" class="md-card span-12">
-      <b>样本不足</b>
+      <div class="md-card-head">
+        <h2>样本不足</h2>
+      </div>
       <p class="md-muted">
         群体分析已关闭，只保留在线与健康计数（当前 {{ devices.length }} 台设备）；热力图、异常与词云都不显示。
       </p>
@@ -244,18 +243,22 @@ const wordOption = computed(() => {
             {{ heat?.label }}，色深是相对基线的 z（±2.5 截断）；悬停看均值与窗口数
           </span>
         </div>
-        <ChartBox :option="heatOption" height="320px" label="24 小时乘 7 天的时段热力图"
-                  :empty="!heat?.cells?.length" empty-text="暂无时段热力" />
+        <ChartBox v-if="heat?.cells?.length" :option="heatOption" height="320px"
+                  label="24 小时乘 7 天的时段热力图" />
+        <EmptyState v-else compact title="暂无时段热力"
+                    :hint="`${heat?.label || '当前筛选'} 最近 7 天还没有可用的聚合窗口。`" />
       </section>
 
-      <section class="md-card span-7">
+      <section class="md-card span-6">
         <div class="md-card-head">
           <h2>异常窗口</h2>
           <span class="meta">连续 2 个窗口 |z| ≥ 2.5，最近 7 天 {{ anomalies.length }} 个</span>
         </div>
-        <ChartBox :option="anomalyOption" height="224px" label="各设备的异常窗口"
-                  :empty="!anomalies.length" empty-text="最近 7 天没有异常窗口" />
-        <ul class="counts">
+        <ChartBox v-if="anomalies.length" :option="anomalyOption" height="240px"
+                  label="各设备的异常窗口" />
+        <EmptyState v-else compact title="最近 7 天没有异常窗口"
+                    hint="连续 2 个窗口 |z| ≥ 2.5 才会标记；当前无需处理。" />
+        <ul v-if="anomalies.length" class="counts">
           <li v-for="d in counts" :key="d.device_id">
             <span class="sev" :class="d.count ? 'sev--notice' : 'sev--ok'">
               <span class="sev-dot"></span>{{ d.name }}
@@ -265,24 +268,26 @@ const wordOption = computed(() => {
         </ul>
       </section>
 
-      <section class="md-card span-5">
+      <section class="md-card span-6">
         <div class="md-card-head">
           <h2>建议用词</h2>
           <span class="meta">最近 7 天，词典分词</span>
         </div>
-        <ChartBox :option="wordOption" height="224px" :on-click="drillWord" label="建议文本的词云"
-                  :empty="!words.length" empty-text="暂无词云" />
-        <p class="md-muted small hint">只统计用词频次，不表示严重程度；点词看原文。</p>
+        <ChartBox v-if="words.length" :option="wordOption" height="240px" :on-click="drillWord"
+                  label="建议文本的词云" />
+        <EmptyState v-else compact title="暂无词云"
+                    hint="需要最近 7 天的建议文本；样本不足时不生成词云。" />
+        <p v-if="words.length" class="md-muted small hint">只统计用词频次，不表示严重程度；点词看原文。</p>
       </section>
 
       <section v-if="picked" class="md-card span-12">
         <div class="md-card-head">
           <h3>「{{ picked }}」相关的建议</h3>
-          <button class="md-btn md-btn--text" @click="picked = ''">收起</button>
+          <md-text-button type="button" @click="picked = ''">收起</md-text-button>
         </div>
-        <div class="md-list">
+        <div v-if="pickedAdvice.length" class="md-list">
           <div v-for="a in pickedAdvice" :key="a.id" class="md-list-item">
-            <span class="sev-tag" :class="a.risk === 'alert' ? 'sev-tag--notice' : 'sev-tag--idle'">
+            <span class="md-status" :class="a.risk === 'alert' ? 'md-status--notice' : 'md-status--idle'">
               {{ a.risk === 'alert' ? '告警' : '关注' }}
             </span>
             <div class="md-grow">
@@ -290,8 +295,8 @@ const wordOption = computed(() => {
               <div class="md-muted small">{{ a.device_id }}，{{ fmtTime(a.created_at) }}</div>
             </div>
           </div>
-          <p v-if="!pickedAdvice.length" class="md-muted">没有包含这个词的建议。</p>
         </div>
+        <EmptyState v-else compact title="没有包含这个词的建议" />
       </section>
     </template>
   </div>
@@ -299,13 +304,13 @@ const wordOption = computed(() => {
 
 <style scoped>
 .error { color: var(--md-error); max-width: var(--content-max); margin: 0 auto var(--space-3); }
-.pick { width: 220px; }
+.pick { width: 190px; }
 .counts {
   display: flex;
   gap: var(--space-4);
   flex-wrap: wrap;
-  margin-top: var(--space-3);
-  padding-top: var(--space-3);
+  margin: var(--space-3) 0 0;
+  padding: var(--space-3) 0 0;
   border-top: 1px solid var(--md-outline-variant);
   list-style: none;
 }

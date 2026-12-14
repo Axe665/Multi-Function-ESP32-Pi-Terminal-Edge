@@ -1,10 +1,13 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { api, fmtTime } from '../api'
-import PageLead from '../components/PageLead.vue'
 import KpiRow from '../components/KpiRow.vue'
 import ChartBox from '../components/ChartBox.vue'
+import EmptyState from '../components/EmptyState.vue'
 import AdminAuthCard from '../components/AdminAuthCard.vue'
+import MdTextField from '../components/md/MdTextField.vue'
+import MdSwitch from '../components/md/MdSwitch.vue'
 import { chartTokens, useTheme } from '../lib/theme'
 import { useSnack } from '../components/useSnack'
 
@@ -17,6 +20,7 @@ const certs = ref([])
 const paired = ref(0)
 const error = ref('')
 const busy = ref(false)
+const router = useRouter()
 const { toast } = useSnack()
 const { theme } = useTheme()
 const tk = computed(() => chartTokens(theme.value))
@@ -31,16 +35,16 @@ const outboxOption = computed(() => {
     grid: { left: 4, right: 8, top: 18, bottom: 4, containLabel: true },
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
     xAxis: { type: 'category', data: ['已发送', '待发送', '失败'],
-             axisLabel: { fontSize: 11, color: t.axis }, axisLine: { lineStyle: { color: t.split } }, axisTick: { show: false } },
+             axisLabel: { fontSize: 12, color: t.axis }, axisLine: { lineStyle: { color: t.split } }, axisTick: { show: false } },
     yAxis: { type: 'value', minInterval: 1, splitLine: { lineStyle: { color: t.split } },
-             axisLabel: { fontSize: 10, color: t.axis } },
+             axisLabel: { fontSize: 11, color: t.axis } },
     series: [{
       type: 'bar', data: [sent, pending, failed], barMaxWidth: 30,
       itemStyle: {
         color: (p) => [t.line, t.palette[2], t.critical][p.dataIndex],
         borderRadius: [4, 4, 0, 0],
       },
-      label: { show: true, position: 'top', fontSize: 10, color: t.axis },
+      label: { show: true, position: 'top', fontSize: 12, color: t.axis },
     }],
   }
 })
@@ -57,13 +61,13 @@ const intervalOption = computed(() => {
     grid: { left: 4, right: 8, top: 18, bottom: 4, containLabel: true },
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
     xAxis: { type: 'category', data: ['≤15 分', '16–30', '31–60', '>60'],
-             axisLabel: { fontSize: 11, color: t.axis }, axisLine: { lineStyle: { color: t.split } }, axisTick: { show: false } },
+             axisLabel: { fontSize: 12, color: t.axis }, axisLine: { lineStyle: { color: t.split } }, axisTick: { show: false } },
     yAxis: { type: 'value', minInterval: 1, splitLine: { lineStyle: { color: t.split } },
-             axisLabel: { fontSize: 10, color: t.axis } },
+             axisLabel: { fontSize: 11, color: t.axis } },
     series: [{
       type: 'bar', data: buckets, barMaxWidth: 30,
       itemStyle: { color: t.palette[1], borderRadius: [4, 4, 0, 0] },
-      label: { show: true, position: 'top', fontSize: 10, color: t.axis },
+      label: { show: true, position: 'top', fontSize: 12, color: t.axis },
     }],
   }
 })
@@ -154,6 +158,10 @@ async function connectCloud(url) {
   await saveCloud()
 }
 
+const toNumber = (v) => (v === '' || v === null ? '' : Number(v))
+const outboxStatus = (x) => (x.sent_at ? '已送达' : x.last_error ? '失败' : '等待')
+const outboxStatusClass = (x) => (x.sent_at ? 'md-status--ok' : x.last_error ? 'md-status--critical' : 'md-status--notice')
+
 onMounted(load)
 const cloud = () => [
   { label: '云地址', value: overview.value?.cloud_url || '未配置', note: overview.value?.cloud_enabled ? '自动上报已开启' : '报表只留在本机' },
@@ -163,102 +171,16 @@ const cloud = () => [
 </script>
 
 <template>
+  <Teleport to="#appbar-actions">
+    <md-filled-button type="button" :disabled="busy" @click="pushNow">立即上报</md-filled-button>
+  </Teleport>
+
   <p v-if="error" class="error">{{ error }}</p>
 
-  <PageLead sub="上报节奏、云连接、保留期与隐私计数。">
-    <button class="md-btn" :disabled="busy" @click="pushNow">立即上报</button>
-  </PageLead>
-
   <div class="md-grid">
-    <AdminAuthCard />
     <KpiRow :items="cloud()" />
 
-    <section class="md-card span-6">
-      <div class="md-card-head">
-        <h2>发件箱</h2>
-        <span class="meta">{{ outbox.length }} 份</span>
-      </div>
-      <ChartBox :option="outboxOption" height="140px" label="发件箱按状态统计"
-                :empty="!outbox.length" empty-text="发件箱是空的" />
-    </section>
-
-    <section class="md-card span-6">
-      <div class="md-card-head">
-        <h2>上报间隔</h2>
-        <span class="meta">相邻报表的生成间隔</span>
-      </div>
-      <ChartBox :option="intervalOption" height="140px" label="相邻报表的生成间隔分布"
-                :empty="outbox.length < 2" empty-text="报表还不够" empty-hint="至少两份报表才能算间隔。" />
-    </section>
-
-    <section class="md-card span-6">
-      <div class="md-card-head">
-        <h2>云连接</h2>
-        <span class="meta">{{ overview?.cloud_enabled ? '自动上报已开启' : '报表只留在本机' }}</span>
-      </div>
-      <div class="form">
-        <label class="md-field">
-          <span>云地址</span>
-          <input v-model="cloudUrl" placeholder="https://cloud.local:8443" />
-        </label>
-        <label class="md-field">
-          <span>访问令牌（可选）</span>
-          <input v-model="cloudToken" />
-        </label>
-      </div>
-      <div class="actions">
-        <button class="md-btn" :disabled="busy" @click="saveCloud">保存并连接</button>
-        <button class="md-btn md-btn--tonal" :disabled="cloudSearching" @click="searchCloud">
-          {{ cloudSearching ? '搜索中…' : '搜索云' }}
-        </button>
-      </div>
-      <ul v-if="cloudFound.length" class="cloud-list">
-        <li v-for="item in cloudFound" :key="item.url">
-          <div>
-            <strong class="md-mono">{{ item.url }}</strong>
-            <span class="md-muted"> · {{ item.ca_fp || '无指纹' }} · {{ item.trusted ? '可信' : '未校验' }}</span>
-          </div>
-          <button class="md-btn md-btn--tonal" :disabled="busy" @click="connectCloud(item.url)">连接</button>
-        </li>
-      </ul>
-    </section>
-
-    <section class="md-card span-6">
-      <div class="md-card-head">
-        <h2>上报</h2>
-        <span class="meta">节奏与保留期</span>
-      </div>
-      <div v-if="settings" class="form">
-        <label class="md-field">
-          <span>上报节奏（分钟）</span>
-          <input v-model.number="settings.report_cadence_min" type="number" min="5" />
-        </label>
-        <label class="md-field">
-          <span>保留天数</span>
-          <input v-model.number="settings.retention_days" type="number" min="7" />
-        </label>
-        <label class="check">
-          <input v-model="settings.cloud_enabled" type="checkbox" />
-          <span>启用自动上报</span>
-        </label>
-        <label class="check">
-          <input v-model="settings.personalization" type="checkbox" />
-          <span>个性化建议</span>
-        </label>
-        <label class="check">
-          <input v-model="settings.group_analysis" type="checkbox" />
-          <span>启用群体分析（k≥5）</span>
-        </label>
-      </div>
-      <p v-else class="md-muted">读取中…</p>
-      <div class="actions">
-        <button class="md-btn" :disabled="busy || !settings" @click="save">保存</button>
-      </div>
-      <p class="md-muted small hint">
-        失败按 1 / 5 / 30 分钟、2 小时退避；报表最多保留 7 天。
-        上报节奏决定自动打包间隔；保留天数影响本机聚合与发件箱。
-      </p>
-    </section>
+    <AdminAuthCard class="auth-card" />
 
     <section class="md-card span-6">
       <div class="md-card-head">
@@ -279,8 +201,145 @@ const cloud = () => [
 
     <section class="md-card span-6">
       <div class="md-card-head">
+        <h2>云连接</h2>
+        <span class="meta">{{ overview?.cloud_enabled ? '自动上报已开启' : '报表只留在本机' }}</span>
+      </div>
+      <div class="form">
+        <MdTextField
+          v-model="cloudUrl"
+          label="云地址"
+          placeholder="https://cloud.local:8443"
+          supporting-text="留空并保存可清空云配置"
+        />
+        <MdTextField v-model="cloudToken" label="访问令牌（可选）" />
+      </div>
+      <div class="actions">
+        <md-filled-button type="button" :disabled="busy" @click="saveCloud">保存并连接</md-filled-button>
+        <md-filled-tonal-button type="button" :disabled="cloudSearching" @click="searchCloud">
+          {{ cloudSearching ? '搜索中…' : '搜索云' }}
+        </md-filled-tonal-button>
+      </div>
+      <div v-if="cloudFound.length" class="md-list cloud-list">
+        <div v-for="item in cloudFound" :key="item.url" class="md-list-item cloud-item">
+          <div class="md-grow">
+            <div class="md-list-title md-mono url">{{ item.url }}</div>
+            <div class="md-list-sub fp">{{ item.ca_fp || '无指纹' }} · {{ item.trusted ? '可信' : '未校验' }}</div>
+          </div>
+          <md-filled-tonal-button type="button" :disabled="busy" @click="connectCloud(item.url)">连接</md-filled-tonal-button>
+        </div>
+      </div>
+    </section>
+
+    <section class="md-card span-6">
+      <div class="md-card-head">
+        <h2>上报</h2>
+        <span class="meta">节奏与保留期</span>
+      </div>
+      <div v-if="settings" class="form">
+        <div class="form-row">
+          <MdTextField
+            :model-value="settings.report_cadence_min"
+            type="number"
+            min="5"
+            label="上报节奏（分钟）"
+            supporting-text="最小 5 分钟，决定自动打包间隔"
+            @update:model-value="(v) => (settings.report_cadence_min = toNumber(v))"
+          />
+          <MdTextField
+            :model-value="settings.retention_days"
+            type="number"
+            min="7"
+            label="保留天数"
+            supporting-text="影响本机聚合与发件箱"
+            @update:model-value="(v) => (settings.retention_days = toNumber(v))"
+          />
+        </div>
+        <MdSwitch v-model="settings.cloud_enabled" label="启用自动上报" />
+        <MdSwitch v-model="settings.personalization" label="个性化建议" />
+        <MdSwitch v-model="settings.group_analysis" label="启用群体分析（k≥5）" />
+        <p class="md-muted small field-help">
+          开启群体分析后才会出现分设备走势、时段热力与聚合批次；k≥5 才入库。
+        </p>
+      </div>
+      <p v-else class="md-muted">读取中…</p>
+      <div class="actions">
+        <md-filled-button type="button" :disabled="busy || !settings" @click="save">保存</md-filled-button>
+      </div>
+      <p class="md-muted small hint">
+        失败按 1 / 5 / 30 分钟、2 小时退避；报表最多保留 7 天。
+        上报节奏决定自动打包间隔；保留天数影响本机聚合与发件箱。
+      </p>
+    </section>
+
+    <section class="md-card span-8">
+      <div class="md-card-head">
+        <h2>发件箱</h2>
+        <span class="meta">{{ outbox.length }} 份报表</span>
+      </div>
+      <div v-if="outbox.length">
+        <ChartBox :option="outboxOption" height="150px" label="发件箱按状态统计" />
+        <div class="md-table-wrap outbox-table">
+          <table class="md-table md-table--sticky">
+            <thead><tr><th>报告</th><th>生成</th><th>状态</th><th class="num">次数</th><th>最后一次错误</th></tr></thead>
+            <tbody>
+              <tr v-for="x in outbox" :key="x.report_id">
+                <td class="md-mono">{{ x.report_id }}</td>
+                <td>{{ fmtTime(x.created_at, true) }}</td>
+                <td>
+                  <span class="md-status" :class="outboxStatusClass(x)">{{ outboxStatus(x) }}</span>
+                </td>
+                <td class="num">{{ x.attempts }}</td>
+                <td class="md-muted error-cell">{{ x.last_error || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="md-muted small hint">共 {{ outbox.length }} 份，表格内滚动查看全部。</p>
+      </div>
+      <EmptyState v-else compact title="发件箱是空的" hint="报表生成后会先进入这里，再由云连接送达。" />
+    </section>
+
+    <section class="md-card span-4">
+      <div class="md-card-head">
+        <h2>上报间隔</h2>
+        <span class="meta">相邻报表的生成间隔</span>
+      </div>
+      <ChartBox v-if="outbox.length >= 2" :option="intervalOption" height="150px"
+                label="相邻报表的生成间隔分布" />
+      <EmptyState v-else compact title="报表还不够" hint="至少两份报表才能算间隔。" />
+    </section>
+
+    <section class="md-card span-8">
+      <div class="md-card-head">
+        <h2>报表预览</h2>
+        <span class="meta">
+          {{ preview ? `report_id ${preview.report_id} 前 8 行` : '预览不可用' }}
+        </span>
+      </div>
+      <div v-if="preview?.sample?.length" class="md-table-wrap preview-table">
+        <table class="md-table md-table--sticky">
+          <thead>
+            <tr><th>设备</th><th>日期</th><th>指标</th><th class="num">均值</th><th class="num">斜率</th><th class="num">z</th><th class="num">k</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(r, i) in preview.sample" :key="i">
+              <td class="md-mono">{{ r.device_id }}</td>
+              <td>{{ r.day }}</td>
+              <td>{{ r.metric }}</td>
+              <td class="num">{{ r.mean }}</td>
+              <td class="num">{{ r.slope }}</td>
+              <td class="num">{{ r.z }}</td>
+              <td class="num">{{ r.k }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <EmptyState v-else compact title="暂时没有可上报的日聚合" />
+    </section>
+
+    <section class="md-card span-4">
+      <div class="md-card-head">
         <h2>证书与设备接入</h2>
-        <RouterLink class="md-btn md-btn--text" to="/access">去接入页</RouterLink>
       </div>
       <div class="md-list">
         <div class="md-list-item"><div class="md-grow">已配对设备</div><span class="md-mono">{{ paired }}</span></div>
@@ -290,103 +349,42 @@ const cloud = () => [
           <span class="md-mono">{{ certs.filter((c) => c.expiring).length }}</span>
         </div>
       </div>
-    </section>
-
-    <section class="md-card span-12">
-      <div class="md-card-head">
-        <h2>报表预览</h2>
-        <span class="meta">
-          {{ preview ? `report_id ${preview.report_id} 前 8 行` : '预览不可用' }}
-        </span>
+      <div class="actions">
+        <md-text-button type="button" @click="router.push('/access')">去接入页</md-text-button>
       </div>
-      <table v-if="preview?.sample?.length" class="md-table">
-        <thead>
-          <tr><th>设备</th><th>日期</th><th>指标</th><th class="num">均值</th><th class="num">斜率</th><th class="num">z</th><th class="num">k</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="(r, i) in preview.sample" :key="i">
-            <td class="md-mono">{{ r.device_id }}</td>
-            <td>{{ r.day }}</td>
-            <td>{{ r.metric }}</td>
-            <td class="num">{{ r.mean }}</td>
-            <td class="num">{{ r.slope }}</td>
-            <td class="num">{{ r.z }}</td>
-            <td class="num">{{ r.k }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-else class="md-muted">暂时没有可上报的日聚合。</p>
-    </section>
-
-    <section class="md-card span-12">
-      <div class="md-card-head">
-        <h2>发件箱</h2>
-        <span class="meta">{{ outbox.length }} 份报表</span>
-      </div>
-      <table class="md-table">
-        <thead><tr><th>报告</th><th>生成</th><th>状态</th><th class="num">次数</th><th>最后一次错误</th></tr></thead>
-        <tbody>
-          <tr v-for="x in outbox" :key="x.report_id">
-            <td class="md-mono">{{ x.report_id }}</td>
-            <td>{{ fmtTime(x.created_at, true) }}</td>
-            <td>
-              <span class="md-chip" :class="x.sent_at ? 'md-chip--ok' : 'md-chip--warn'">
-                {{ x.sent_at ? '已送达' : '等待' }}
-              </span>
-            </td>
-            <td class="num">{{ x.attempts }}</td>
-            <td class="md-muted">{{ x.last_error || '—' }}</td>
-          </tr>
-          <tr v-if="!outbox.length"><td colspan="5" class="md-muted">还没有报表。</td></tr>
-        </tbody>
-      </table>
     </section>
   </div>
 </template>
 
 <style scoped>
 .error { color: var(--md-error); max-width: var(--content-max); margin: 0 auto var(--space-3); }
+.auth-card { max-width: none; }
 .form {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  margin-bottom: var(--space-3);
+  gap: var(--space-4);
+  margin-bottom: var(--space-4);
 }
-.check {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  font: var(--md-body-medium);
-  color: var(--md-on-surface);
-  min-height: 32px;
-  cursor: pointer;
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--space-4);
+  align-items: start;
 }
-.check input {
-  width: 20px;
-  height: 20px;
-  accent-color: var(--md-primary);
-}
+.field-help { margin-top: calc(var(--space-2) * -1); }
 .small { font: var(--md-body-small); }
 .hint { margin-top: var(--space-3); }
 .actions {
   display: flex;
+  align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
 }
-.cloud-list {
-  list-style: none;
-  margin: var(--space-3) 0 0;
-  padding: 0;
-  display: grid;
-  gap: var(--space-2);
-}
-.cloud-list li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--md-outline-variant);
-  border-radius: var(--md-shape-sm);
-}
+.outbox-table { max-height: 340px; margin-top: var(--space-3); }
+.preview-table { max-height: 380px; }
+.error-cell { max-width: 320px; overflow-wrap: anywhere; }
+.cloud-list { margin-top: var(--space-3); }
+.cloud-item { padding-left: 0; padding-right: 0; }
+.url { font-size: 13px; overflow-wrap: anywhere; }
+.fp { overflow-wrap: anywhere; }
 </style>

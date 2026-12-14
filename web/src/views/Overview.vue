@@ -3,10 +3,11 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, fmtNum, fmtTime } from '../api'
 import { chartTokens, useTheme } from '../lib/theme'
-import PageLead from '../components/PageLead.vue'
 import StatusBar from '../components/StatusBar.vue'
 import AlertList from '../components/AlertList.vue'
 import ChartBox from '../components/ChartBox.vue'
+import EmptyState from '../components/EmptyState.vue'
+import Icon from '../components/Icon.vue'
 
 const o = ref(null)
 const alerts = ref([])
@@ -70,6 +71,10 @@ onBeforeUnmount(() => clearInterval(timer))
 
 const status = computed(() => o.value?.status || { level: 'ok' })
 
+// AlertList 只展示待处理/已静音，计数跟着同一口径走
+const pendingAlerts = computed(() =>
+  alerts.value.filter((a) => a.state === 'pending' || a.state === 'muted').length)
+
 const headline = computed(() => {
   const v = o.value
   if (!v) return '总览'
@@ -129,12 +134,14 @@ const spark = computed(() => lines.value.map(({ lane, metric, points }) => {
     return `${x.toFixed(2)},${y.toFixed(2)}`
   }).join(' ')
   return {
-    name: lane.name, metric,
+    name: lane.name, metric, hasData: pts.length > 0,
     last: pts.length ? `${fmtNum(pts[pts.length - 1].mean, metric?.decimals ?? 1)}${metric?.unit || ''}` : '—',
     range: pts.length ? `${fmtNum(min, metric?.decimals ?? 1)}–${fmtNum(max, metric?.decimals ?? 1)}${metric?.unit || ''}` : '',
     d, color: tk.value.line, unit: metric?.unit || '',
   }
 }))
+
+const sparkRows = computed(() => spark.value.filter((s) => s.hasData))
 
 // 3. 7×24 异常热力
 const heatOption = computed(() => {
@@ -142,14 +149,14 @@ const heatOption = computed(() => {
   const cells = heat.value?.cells || []
   const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
   return {
-    grid: { left: 4, right: 8, top: 2, bottom: 18, containLabel: true },
+    grid: { left: 4, right: 8, top: 4, bottom: 24, containLabel: true },
     tooltip: {
       formatter: (p) => `${days[p.value[1]]} ${String(p.value[0]).padStart(2, '0')}:00<br/>z ${p.value[2].toFixed(2)}`,
     },
     xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0')),
-             axisLabel: { fontSize: 10, color: t.axis, interval: 3 }, axisLine: { show: false }, axisTick: { show: false } },
-    // 7 行挤在 ~100px 里，两个字会叠在一起；轴上只留「日/一/二」，完整星期名放 tooltip
-    yAxis: { type: 'category', data: days.map((d) => d[1]), axisLabel: { fontSize: 10, color: t.axis, interval: 0 },
+             axisLabel: { fontSize: 11, color: t.axis, interval: 3 }, axisLine: { show: false }, axisTick: { show: false } },
+    // 7 行挤在小图里，两个字会叠在一起；轴上只留「日/一/二」，完整星期名放 tooltip
+    yAxis: { type: 'category', data: days.map((d) => d[1]), axisLabel: { fontSize: 12, color: t.axis, interval: 0 },
              axisLine: { show: false }, axisTick: { show: false } },
     visualMap: { show: false, min: -2.5, max: 2.5, inRange: { color: t.heatZ } },
     series: [{
@@ -173,7 +180,7 @@ const riskOption = computed(() => {
     grid: { left: 4, right: 26, top: 6, bottom: 4, containLabel: true },
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
     xAxis: { type: 'value', max: step * 3, interval: step, splitLine: { lineStyle: { color: t.split } }, axisLabel: { fontSize: 12, color: t.axis } },
-    yAxis: { type: 'category', data: labels, axisLabel: { fontSize: 13, color: t.text },
+    yAxis: { type: 'category', data: labels, axisLabel: { fontSize: 12, color: t.text },
              axisLine: { show: false }, axisTick: { show: false } },
     series: [{
       type: 'bar', data, barWidth: '58%',
@@ -208,35 +215,15 @@ const deltaOption = computed(() => {
   }
 })
 
-// 6. 指标覆盖：每个指标有几台设备在报
-const coverOption = computed(() => {
-  const t = tk.value
+// 6. 指标覆盖：每个指标有几台设备在报（列表比横向柱更好读，指标多也不会挤）
+const coverage = computed(() => {
   const devs = devices.value || []
   const metrics = [...new Set(devs.flatMap((d) => (d.metrics || []).map((m) => m.metric)))].sort()
-  const counts = metrics.map((m) => ({
-    metric: m,
-    label: devs.flatMap((d) => (d.metrics || [])).find((x) => x.metric === m)?.label || m,
-    devices: devs.filter((d) => (d.metrics || []).some((x) => x.metric === m)).map((d) => d.device_id),
-  }))
-  return {
-    grid: { left: 4, right: 26, top: 6, bottom: 4, containLabel: true },
-    tooltip: {
-      trigger: 'axis', axisPointer: { type: 'shadow' },
-      formatter: (p) => `${counts[p[0].dataIndex].label}<br/>${counts[p[0].dataIndex].devices.join('，')}`,
-    },
-    xAxis: { type: 'value', max: Math.max(1, devs.length), minInterval: 1,
-             splitLine: { lineStyle: { color: t.split } }, axisLabel: { fontSize: 12, color: t.axis } },
-    yAxis: { type: 'category', data: counts.map((c) => c.label), axisLabel: { fontSize: 13, color: t.text },
-             axisLine: { show: false }, axisTick: { show: false } },
-    series: [{
-      type: 'bar', data: counts.map((c) => c.devices.length), barWidth: '58%',
-      itemStyle: { color: t.line, borderRadius: [0, 4, 4, 0] },
-      label: {
-        show: true, position: 'right', fontSize: 12, color: t.axis,
-        formatter: (p) => `${p.value}/${devs.length}`,
-      },
-    }],
-  }
+  return metrics.map((m) => {
+    const hit = devs.flatMap((d) => d.metrics || []).find((x) => x.metric === m)
+    const on = devs.filter((d) => (d.metrics || []).some((x) => x.metric === m))
+    return { metric: m, label: hit?.label || m, devices: on }
+  })
 })
 
 const adviceRows = computed(() => {
@@ -249,17 +236,19 @@ const adviceRows = computed(() => {
   return [...seen.values()].slice(0, 5)
 })
 
+const riskLabel = (risk) => (risk === 'alert' ? '告警' : risk === 'watch' ? '关注' : '提示')
+const riskStatus = (risk) => (risk === 'alert' ? 'md-status--notice' : risk === 'watch' ? 'md-status--idle' : 'md-status--neutral')
 </script>
 
 <template>
+  <Teleport to="#appbar-actions">
+    <md-filled-tonal-button type="button" @click="load">刷新</md-filled-tonal-button>
+    <md-text-button type="button" @click="router.push('/settings')">上云设置</md-text-button>
+  </Teleport>
+
   <p v-if="error" class="error">读不到总览：{{ error }}</p>
 
-  <PageLead sub="5 分钟聚合窗口，k≥5 才入库；点设备进详情">
-    <button class="md-btn md-btn--tonal" @click="load">刷新</button>
-    <RouterLink class="md-btn" to="/settings">上云设置</RouterLink>
-  </PageLead>
-
-  <div class="md-grid dense">
+  <div class="md-grid">
     <StatusBar :status="status" :title="headline" :sub="sub" />
 
     <section v-if="o?.insufficient" class="md-card span-12">
@@ -267,42 +256,47 @@ const adviceRows = computed(() => {
         <h2>样本不足</h2>
         <span class="meta">{{ o.reason }}</span>
       </div>
-      <p class="md-muted">
+      <p class="md-muted insufficient-text">
         当前 {{ o.devices_online }}/{{ o.devices_total }} 台在线{{ o.devices_connected ? `（${o.devices_connected} 台已连接 · 暂无数据）` : '' }}，告警 {{ o.status?.critical }} 条严重、
         {{ o.status?.notice }} 条待确认。开启群体分析后才会显示分设备的走势与聚合。
       </p>
-      <RouterLink class="md-btn md-btn--tonal" to="/settings">去设置里开启群体分析</RouterLink>
+      <div class="insufficient-actions">
+        <md-filled-tonal-button type="button" @click="router.push('/settings')">去设置里开启群体分析</md-filled-tonal-button>
+      </div>
     </section>
 
     <template v-else>
-      <section class="md-card span-8 card-b">
+      <section class="md-card span-8">
         <div class="md-card-head">
           <h2>链路 · 最近 24 个窗口</h2>
-          <span class="meta">实心格为已收到</span>
+          <div class="head-end">
+            <span class="meta">实心格为已收到</span>
+            <RouterLink class="card-link" to="/devices">设备<Icon name="chevron_right" :size="18" /></RouterLink>
+          </div>
         </div>
-        <div class="chart-fill">
-          <ChartBox :option="lanesOption" height="100%" label="各设备最近 24 个窗口的收取情况"
-                    :empty="!(o?.lanes || []).length" empty-text="还没有窗口" @click="router.push('/devices')" />
-        </div>
+        <ChartBox v-if="(o?.lanes || []).length" class="chart-link" :option="lanesOption" height="240px"
+                  label="各设备最近 24 个窗口的收取情况" @click="router.push('/devices')" />
+        <EmptyState v-else compact title="还没有窗口" hint="终端上报后这里会显示最近 24 个 5 分钟窗口的收取情况。" />
       </section>
 
-      <aside class="md-card span-4 card-b">
+      <aside class="md-card span-4">
         <div class="md-card-head">
           <h2>待处理</h2>
-          <span class="meta">{{ o ? alerts.length : '—' }} 条</span>
+          <span class="meta">{{ o ? pendingAlerts : '—' }} 条</span>
         </div>
-        <div class="list-scroll">
-          <AlertList :alerts="alerts" :limit="8" @changed="load" />
-        </div>
+        <AlertList :alerts="alerts" :limit="8" @changed="load" />
       </aside>
 
-      <section class="md-card span-8 card-c">
+      <section class="md-card span-8">
         <div class="md-card-head">
           <h2>每设备 24h 走势</h2>
-          <span class="meta">各自主指标，独立刻度</span>
+          <div class="head-end">
+            <span class="meta">各自主指标，独立刻度</span>
+            <RouterLink class="card-link" to="/devices">全部设备<Icon name="chevron_right" :size="18" /></RouterLink>
+          </div>
         </div>
-        <div class="spark-list">
-          <div v-for="s in spark" :key="s.name" class="spark-row">
+        <div v-if="sparkRows.length" class="spark-list">
+          <div v-for="s in sparkRows" :key="s.name" class="spark-row">
             <span class="spark-name">{{ s.name }}</span>
             <svg class="spark" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
               <line x1="0" y1="16" x2="100" y2="16" :stroke="tk.split" stroke-width="1" vector-effect="non-scaling-stroke" />
@@ -315,63 +309,74 @@ const adviceRows = computed(() => {
               <span class="md-muted">{{ s.range }}</span>
             </span>
           </div>
-          <p v-if="!spark.length" class="md-muted">没有可画的序列。</p>
         </div>
+        <EmptyState v-else compact title="没有可画的序列" hint="设备还没有可用的 24 小时聚合数据。" />
       </section>
 
-      <section class="md-card span-4 card-c">
+      <section class="md-card span-4">
         <div class="md-card-head">
           <h2>最近建议</h2>
-          <span class="meta">{{ o?.advice_24h ?? 0 }} 条 / 24 h</span>
+          <span class="meta">{{ advice.length ? `${advice.length} 条` : '—' }}</span>
         </div>
-        <div class="md-list list-scroll">
-          <div v-for="a in adviceRows.slice(0, 8)" :key="a.id" class="advice-row">
-            <span class="sev-tag" :class="a.risk === 'alert' ? 'sev-tag--notice' : 'sev-tag--idle'">
-              {{ a.risk === 'alert' ? '告警' : '关注' }}
-            </span>
+        <div v-if="adviceRows.length" class="md-list">
+          <div v-for="a in adviceRows" :key="a.id" class="md-list-item advice-row">
+            <span class="md-status" :class="riskStatus(a.risk)">{{ riskLabel(a.risk) }}</span>
             <div class="md-grow">
               <div class="advice-text">{{ a.text }}</div>
               <div class="md-muted small">{{ a.device_id }}，{{ fmtTime(a.created_at) }}</div>
             </div>
           </div>
-          <p v-if="!adviceRows.length" class="md-muted">今天没有建议。</p>
         </div>
+        <EmptyState v-else compact title="今天没有建议" />
       </section>
 
-      <section class="md-card span-4 card-d">
+      <section class="md-card span-4">
         <div class="md-card-head">
           <h2>7×24 异常</h2>
           <span class="meta">{{ heat?.label || '—' }} 相对基线 z</span>
         </div>
-        <div class="chart-fill"><ChartBox :option="heatOption" height="100%" label="按星期与小时统计的异常热力"
-                    :empty="!heat?.cells?.length" empty-text="暂无异常热力" /></div>
+        <ChartBox v-if="heat?.cells?.length" :option="heatOption" height="200px" label="按星期与小时统计的异常热力" />
+        <EmptyState v-else compact title="暂无异常热力" hint="选中的设备与指标最近 7 天还没有可用的聚合窗口。" />
       </section>
 
-      <section class="md-card span-4 card-d">
+      <section class="md-card span-4">
         <div class="md-card-head">
           <h2>建议风险分布</h2>
           <span class="meta">最近 100 条</span>
         </div>
-        <div class="chart-fill"><ChartBox :option="riskOption" height="100%" label="建议按风险等级的条数"
-                    :empty="!advice.length" empty-text="暂无建议" /></div>
+        <ChartBox v-if="advice.length" :option="riskOption" height="200px" label="建议按风险等级的条数" />
+        <EmptyState v-else compact title="暂无建议" />
       </section>
 
-      <section class="md-card span-4 card-d">
+      <section class="md-card span-4">
         <div class="md-card-head">
           <h2>24h 对比</h2>
           <span class="meta">相对前 24 小时</span>
         </div>
-        <div class="chart-fill"><ChartBox :option="deltaOption" height="100%" label="近 24 小时与前 24 小时对比"
-                    :empty="!(o?.batches_24h || o?.advice_24h)" empty-text="24 小时内没有上报" /></div>
+        <ChartBox v-if="o?.batches_24h || o?.advice_24h" :option="deltaOption" height="200px"
+                  label="近 24 小时与前 24 小时对比" />
+        <EmptyState v-else compact title="24 小时内没有上报" />
       </section>
 
-      <section class="md-card span-12 card-e">
+      <section class="md-card span-12">
         <div class="md-card-head">
           <h2>指标覆盖</h2>
-          <span class="meta">每个指标有几台设备在报</span>
+          <div class="head-end">
+            <span class="meta">每个指标有几台设备在报</span>
+            <RouterLink class="card-link" to="/devices">设备<Icon name="chevron_right" :size="18" /></RouterLink>
+          </div>
         </div>
-        <div class="chart-fill"><ChartBox :option="coverOption" height="100%" label="每个指标上报的设备数"
-                    :empty="!devices.length" empty-text="还没有设备" /></div>
+        <div v-if="coverage.length" class="cover-grid">
+          <div v-for="c in coverage" :key="c.metric" class="cover-row">
+            <span class="cover-label">{{ c.label }}</span>
+            <div class="cover-bar" role="img" :aria-label="`${c.label}：${c.devices.length}/${devices.length} 台设备在报`">
+              <span :style="{ width: `${(c.devices.length / Math.max(1, devices.length)) * 100}%` }"></span>
+            </div>
+            <span class="cover-count"><b class="md-num">{{ c.devices.length }}</b> / {{ devices.length }} 台</span>
+            <span class="cover-devs md-muted">{{ c.devices.map((d) => d.name).join('、') }}</span>
+          </div>
+        </div>
+        <EmptyState v-else compact title="还没有设备" hint="设备上报指标后这里会显示覆盖情况。" />
       </section>
     </template>
   </div>
@@ -383,49 +388,37 @@ const adviceRows = computed(() => {
   max-width: var(--content-max);
   margin: 0 auto var(--space-3);
 }
-.dense {
-  gap: var(--space-3);
-}
-/* 整屏不滚动：每行给固定高度，图表撑满剩下的空间 */
-.card-b, .card-c, .card-d, .card-e {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-.card-b { height: 170px; }
-.card-c { height: 194px; }
-.card-d { height: 194px; }
-.card-e { height: 144px; }
-.chart-fill {
-  flex: 1;
-  min-height: 0;
-}
-.chart-fill > :deep(div) {
-  height: 100%;
-}
+.insufficient-text { margin-bottom: var(--space-4); max-width: 90ch; }
+.insufficient-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
 
-/* 待处理与最近建议固定卡片高度内滚动，条数多时不再压到下一张卡片上 */
-.list-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
+.head-end {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
 }
+.card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font: var(--md-label-large);
+  color: var(--md-primary);
+  border-radius: var(--md-shape-sm);
+}
+.card-link:hover { text-decoration: underline; }
+.chart-link { cursor: pointer; }
 
 .spark-list {
   display: flex;
   flex-direction: column;
-  justify-content: space-around;
-  gap: var(--space-1);
-  flex: 1;
-  min-height: 0;
+  gap: var(--space-2);
 }
 .spark-row {
   display: grid;
-  grid-template-columns: minmax(110px, auto) minmax(0, 1fr) minmax(96px, auto);
+  grid-template-columns: minmax(110px, 160px) minmax(0, 1fr) minmax(96px, auto);
   align-items: center;
   gap: var(--space-3);
+  min-height: 40px;
 }
 .spark-name {
   font: var(--md-body-small);
@@ -434,23 +427,53 @@ const adviceRows = computed(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.spark { width: 100%; height: 26px; display: block; overflow: visible; }
-.spark-val { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2; }
+.spark { width: 100%; height: 28px; display: block; overflow: visible; }
+.spark-val { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.25; }
 .spark-val b { font: var(--md-label-large); color: var(--md-on-surface); }
 .spark-val span { font: var(--md-label-small); }
 
-.advice-row {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-2);
-  padding: 3px 0;
-}
+.advice-row { align-items: flex-start; }
 .advice-text {
-  display: -webkit-box;
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  font: var(--md-body-small);
+  font: var(--md-body-medium);
+  color: var(--md-on-surface);
+  overflow-wrap: anywhere;
 }
 .small { font: var(--md-body-small); }
+
+.cover-grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.cover-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) minmax(120px, 1fr) auto minmax(0, 1.2fr);
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 44px;
+}
+.cover-label { font: var(--md-label-large); color: var(--md-on-surface); }
+.cover-bar {
+  height: 8px;
+  border-radius: var(--md-shape-full);
+  background: var(--md-surface-container-high);
+  overflow: hidden;
+}
+.cover-bar > span {
+  display: block;
+  height: 100%;
+  min-width: 4px;
+  border-radius: var(--md-shape-full);
+  background: var(--md-primary);
+}
+.cover-count { font: var(--md-body-small); color: var(--md-on-surface-variant); white-space: nowrap; }
+.cover-count b { font: var(--md-label-large); color: var(--md-on-surface); }
+.cover-devs { font: var(--md-body-small); overflow-wrap: anywhere; }
+
+@media (max-width: 1099px) {
+  .cover-row {
+    grid-template-columns: minmax(120px, 180px) minmax(0, 1fr) auto;
+  }
+  .cover-devs { grid-column: 1 / -1; padding-left: 0; }
+}
 </style>
