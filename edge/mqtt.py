@@ -195,7 +195,7 @@ class MqttIngest:
         # 拿服务器时间写 last_seen 就等于把死设备刷成在线。在线判定只认
         # 数据上报（ingest.process 里按窗口时间写）
         store.touch_status(device_id)
-        store.set_status(device_id, msg.fw or msg.version, msg.queue_depth)
+        store.set_status(device_id, msg.fw or msg.version, msg.queue_depth, msg.agg)
         if msg.link:
             store.set_link(device_id, msg.link)
         modules = msg.modules

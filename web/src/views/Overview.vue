@@ -291,7 +291,9 @@ const adviceRows = computed(() => {
           <h2>待处理</h2>
           <span class="meta">{{ o ? alerts.length : '—' }} 条</span>
         </div>
-        <AlertList :alerts="alerts" :limit="3" @changed="load" />
+        <div class="list-scroll">
+          <AlertList :alerts="alerts" :limit="8" @changed="load" />
+        </div>
       </aside>
 
       <section class="md-card span-8 card-c">
@@ -322,8 +324,8 @@ const adviceRows = computed(() => {
           <h2>最近建议</h2>
           <span class="meta">{{ o?.advice_24h ?? 0 }} 条 / 24 h</span>
         </div>
-        <div class="md-list">
-          <div v-for="a in adviceRows.slice(0, 3)" :key="a.id" class="advice-row">
+        <div class="md-list list-scroll">
+          <div v-for="a in adviceRows.slice(0, 8)" :key="a.id" class="advice-row">
             <span class="sev-tag" :class="a.risk === 'alert' ? 'sev-tag--notice' : 'sev-tag--idle'">
               {{ a.risk === 'alert' ? '告警' : '关注' }}
             </span>
@@ -400,6 +402,15 @@ const adviceRows = computed(() => {
 }
 .chart-fill > :deep(div) {
   height: 100%;
+}
+
+/* 待处理与最近建议固定卡片高度内滚动，条数多时不再压到下一张卡片上 */
+.list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 .spark-list {

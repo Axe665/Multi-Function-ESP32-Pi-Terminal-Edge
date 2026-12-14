@@ -174,6 +174,9 @@ class StatusMessage(BaseModel):
     link: Literal["wifi", "ethernet", "offline"] | None = None
     queue_depth: int | None = Field(default=None, ge=0)
     modules: list[Any] | None = None
+    # 聚合器自述：enabled / k / emitted / suppressed / reason（k_too_small、
+    # samples_too_small、pending_too_small、no_samples、ok）。只用于解释「暂无数据」。
+    agg: dict[str, Any] | None = None
 
 
 class Command(Strict):

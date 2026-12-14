@@ -54,6 +54,22 @@ def for_device(device_id: str) -> list[dict[str, Any]]:
             (device_id,))]
 
 
+def for_devices(device_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """一次查询读多台设备的目录，避免每台一次 SQLCipher 连接（批量 finding 用）。"""
+    out: dict[str, list[dict[str, Any]]] = {}
+    if not device_ids:
+        return out
+    marks = ",".join("?" * len(device_ids))
+    with store.connect() as conn:
+        rows = conn.execute(
+            f"""SELECT * FROM catalog WHERE device_id IN ({marks})
+                ORDER BY device_id, module_id, metric""",
+            tuple(device_ids)).fetchall()
+    for r in rows:
+        out.setdefault(r["device_id"], []).append(dict(r))
+    return out
+
+
 def get(device_id: str, metric: str) -> dict[str, Any] | None:
     # 每次连接 SQLCipher 都要跑一遍 KDF（约 80 ms），而 label/unit/decimals 是
     # 列表页的热点：一个 overview 就能触发几十次。目录只在 upsert 时变，短缓存够用。

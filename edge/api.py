@@ -189,6 +189,10 @@ def discovery() -> dict[str, Any]:
         out.append({**dev, "scene": base["scene"] if base else None,
                     "paired": bool(base and base["paired_at"]),
                     "link": base["link"] if base else "unknown",
+                    "online": bool(base and base["online"]),
+                    # 没登记过的 mDNS 设备还没心跳，是 awaiting 不是离线
+                    "link_state": base["link_state"] if base else "awaiting",
+                    "agg": base["agg"] if base else None,
                     "last_seen": base["last_seen"] if base else None})
     for d in seen.values():
         out.append({
@@ -196,6 +200,8 @@ def discovery() -> dict[str, Any]:
             "device_id": d["device_id"], "model": _model_name(d["name"]),
             "fw": d["fw"], "port": 4580, "address": None, "scene": d["scene"],
             "link": d["link"], "paired": bool(d["paired_at"]),
+            "online": d["online"], "link_state": d["link_state"],
+            "agg": d.get("agg"),
             "last_seen": d["last_seen"], "source": "registry",
         })
     return {"service": mdns.DEVICE_TYPE, "edge": mdns.mdns.status(), "devices": out}
@@ -287,6 +293,15 @@ def wifi_config(device_id: str, body: dict[str, Any]) -> dict[str, Any]:
             "note": "复制到 U 盘根目录，终端启动时读取；口令不做服务端保存"}
 
 
+@router.delete("/devices/{device_id}", dependencies=admin)
+def unbind_device(device_id: str) -> dict[str, Any]:
+    """解绑：吊销证书（写 CRL）+ 删除设备登记。端下一次握手失败，需重新配对。"""
+    n = security.revoke(device_id, "admin")
+    store.delete_device(device_id)
+    store.audit_action("admin", "device.unbind", device_id, {"certs": n})
+    return {"device_id": device_id, "revoked": n, "unbound": True}
+
+
 @router.post("/devices/{device_id}/revoke", dependencies=admin)
 def revoke(device_id: str) -> dict[str, Any]:
     n = security.revoke(device_id, "admin")
@@ -309,9 +324,19 @@ def pair_codes() -> list[dict[str, Any]]:
 
 # ---------------------------------------------------------------- 查询
 
+_OVERVIEW_CACHE: dict[str, Any] = {"ts": 0, "data": None}
+
+
 @router.get("/overview", dependencies=admin)
 def overview() -> dict[str, Any]:
-    return analysis.overview()
+    # overview 里 findings 是 4 台设备 × 每指标 7 天 trend（几十次 SQLCipher 查询）。
+    # 页面 20 秒轮询一次，短缓存 15 秒，切换页面不再每次等 10 秒。
+    now = time.time() * 1000
+    if _OVERVIEW_CACHE["data"] is not None and now - _OVERVIEW_CACHE["ts"] < 15_000:
+        return _OVERVIEW_CACHE["data"]
+    data = analysis.overview()
+    _OVERVIEW_CACHE.update(ts=now, data=data)
+    return data
 
 
 @router.get("/metrics", dependencies=admin)
@@ -320,8 +345,15 @@ def metric_catalog() -> list[dict[str, Any]]:
     return catalog.all_labels()
 
 
+_DEVICES_CACHE: dict[str, Any] = {"ts": 0, "data": None}
+
+
 @router.get("/devices", dependencies=admin)
 def devices() -> list[dict[str, Any]]:
+    # 每台设备一次 latest_aggregates（N+1），列表页轮询频繁；缓存 10 秒。
+    now = time.time() * 1000
+    if _DEVICES_CACHE["data"] is not None and now - _DEVICES_CACHE["ts"] < 10_000:
+        return _DEVICES_CACHE["data"]
     out = []
     for d in store.devices():
         latest = store.latest_aggregates(d["device_id"]) if _group_on() else []
@@ -335,6 +367,7 @@ def devices() -> list[dict[str, Any]]:
                         "module_id": a["module_id"], "mean": a["mean"], "z": a["z"],
                         "k": a["k"], "ts": a["ts_from"],
                     } for a in latest]})
+    _DEVICES_CACHE.update(ts=now, data=out)
     return out
 
 
@@ -386,7 +419,8 @@ def device_series(device_id: str, metric: str,
 
 @router.get("/heatmap", dependencies=admin)
 def heatmap(device: str, metric: str, days: int = Query(default=7, ge=1, le=30)) -> dict[str, Any]:
-    if not catalog.get(device, metric):
+    # device/metric 可以是 "all"（前端默认「全部设备 × 全部指标」），此时不查 catalog。
+    if device != "all" and metric != "all" and not catalog.get(device, metric):
         raise HTTPException(404, "这台设备没有这个指标")
     if not _group_on():
         return {"metric": metric, "label": catalog.label(device, metric),
@@ -396,8 +430,9 @@ def heatmap(device: str, metric: str, days: int = Query(default=7, ge=1, le=30))
     since = store.now_ms() - days * 86_400_000
     cells = store.heatmap(device, metric, since)
     return {
-        "metric": metric, "label": catalog.label(device, metric),
-        "unit": catalog.unit(device, metric),
+        "metric": metric,
+        "label": "全部指标" if metric == "all" else catalog.label(device, metric),
+        "unit": "" if metric == "all" else catalog.unit(device, metric),
         "days": days, "cells": cells,
         "k_min": min([c["n"] for c in cells] or [0]),
     }

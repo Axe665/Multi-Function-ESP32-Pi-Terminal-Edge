@@ -86,16 +86,27 @@ def rebuild_words() -> None:
     store.rebuild_word_freq(per_day)
 
 
-def trend(device_id: str, metric: str, hours: int = 24) -> dict[str, Any]:
-    now = store.now_ms()
-    span = hours * 3_600_000
-    # 24 小时视图按 15 分钟聚合：5 分钟点的窗口噪声太大，折线读不出趋势
-    step = 3 * config.WINDOW_MS if hours <= 24 else 3_600_000
-    pts = store.series(device_id, metric, now - span, now, step)
-    hist = store.series(device_id, metric, now - 7 * 24 * 3_600_000, now - span, 3_600_000)
-    baseline = sum(p["mean"] for p in hist) / len(hist) if hist else 0.0
+def _resample(rows: list[dict[str, Any]], step_ms: int) -> list[dict[str, Any]]:
+    """把 5 分钟聚合点按 step 重采样（均值），与 store.series 的落桶规则一致。"""
+    if step_ms <= config.WINDOW_MS:
+        return [{"ts": r["ts_from"], "mean": r["mean"], "z": r["z"],
+                 "k": r["k"], "n_subjects": r["n_subjects"]} for r in rows]
+    buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        buckets[r["ts_from"] // step_ms * step_ms].append(r)
+    return [
+        {"ts": b, "mean": sum(x["mean"] for x in xs) / len(xs),
+         "z": sum(x["z"] for x in xs) / len(xs),
+         "k": min(x["k"] for x in xs),
+         "n_subjects": max(x["n_subjects"] for x in xs)}
+        for b, xs in sorted(buckets.items())
+    ]
 
-    info = catalog.get(device_id, metric) or {}
+
+def _trend_from_points(metric: str, pts: list[dict[str, Any]],
+                       hist: list[dict[str, Any]],
+                       info: dict[str, Any]) -> dict[str, Any]:
+    baseline = sum(p["mean"] for p in hist) / len(hist) if hist else 0.0
     if not pts:
         return {"metric": metric, "points": [], "baseline": baseline, "delta": 0.0,
                 "slope": 0.0, "current": 0.0, "k": 0,
@@ -128,6 +139,17 @@ def trend(device_id: str, metric: str, hours: int = 24) -> dict[str, Any]:
     }
 
 
+def trend(device_id: str, metric: str, hours: int = 24) -> dict[str, Any]:
+    now = store.now_ms()
+    span = hours * 3_600_000
+    # 24 小时视图按 15 分钟聚合：5 分钟点的窗口噪声太大，折线读不出趋势
+    step = 3 * config.WINDOW_MS if hours <= 24 else 3_600_000
+    pts = store.series(device_id, metric, now - span, now, step)
+    hist = store.series(device_id, metric, now - 7 * 24 * 3_600_000, now - span, 3_600_000)
+    info = catalog.get(device_id, metric) or {}
+    return _trend_from_points(metric, pts, hist, info)
+
+
 def empty_trend(device_id: str, metric: str) -> dict[str, Any]:
     """群体分析关闭时给前端一个空趋势，形状和 trend() 一致。"""
     info = catalog.get(device_id, metric) or {}
@@ -152,22 +174,15 @@ def trend_range(device_id: str, metric: str, start_ms: int, end_ms: int) -> dict
             "points": pts}
 
 
-def finding(device_id: str) -> dict[str, Any] | None:
-    """该设备最近 24h 最值得说的一句话。"""
-    best = None
-    for row in catalog.for_device(device_id):
-        t = trend(device_id, row["metric"], 24)
-        if not t["points"]:
-            continue
-        pct = (t["delta"] / t["baseline"] * 100) if t["baseline"] else 0.0
-        z_max = max((abs(p["z"]) for p in t["points"]), default=0.0)
-        # 相对变化与统计显著性取大的那个：绝对值大小不该决定谁上榜
-        score = max(abs(pct), z_max * 5)
-        if best is None or score > best["score"]:
-            best = {"score": score, "pct": pct, "z_max": z_max, **t}
-    # 都在基线附近就直说，不硬凑一条
-    if not best or best["score"] < 2:
-        return None
+_FINDING_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_FINDING_TTL_MS = 60_000
+
+
+_FINDING_WINDOW_MS = 24 * 3_600_000
+_FINDING_HISTORY_MS = 7 * 24 * 3_600_000
+
+
+def _finding_sentence(best: dict[str, Any]) -> dict[str, Any]:
     d = best["delta"]
     direction = "高于" if d >= 0 else "低于"
     dec = best["decimals"]
@@ -180,6 +195,59 @@ def finding(device_id: str) -> dict[str, Any] | None:
     text = f"{head}{body}，峰值偏离 {best['z_max']:.1f}σ"
     return {"text": text, "metric": best["metric"], "delta": d,
             "label": best["label"], "unit": best["unit"], "pct": best["pct"]}
+
+
+def findings_for(device_ids: list[str]) -> dict[str, dict[str, Any] | None]:
+    """批量算多台设备的 finding：一次连接取 7 天聚合、一次取目录。
+
+    逐台 finding 要「指标数 × 2 次 series + 指标数 × catalog.get」次连接，
+    每次 SQLCipher 连接都重跑 KDF（~80 ms），overview 冷启动因此 7 s。这里
+    合并成两次连接，其余在内存分桶，结果与逐台 finding() 完全一致。
+    """
+    now = store.now_ms()
+    out: dict[str, dict[str, Any] | None] = {}
+    todo: list[str] = []
+    for did in device_ids:
+        hit = _FINDING_CACHE.get(did)
+        if hit and now - hit[0] < _FINDING_TTL_MS:
+            out[did] = hit[1]
+        else:
+            todo.append(did)
+    if not todo:
+        return out
+    cats = catalog.for_devices(todo)
+    rows = store.aggregates_span(todo, now - _FINDING_HISTORY_MS, now)
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        grouped[(r["device_id"], r["metric"])].append(r)
+    since = now - _FINDING_WINDOW_MS
+    for did in todo:
+        best = None
+        for info in cats.get(did, []):
+            metric = info["metric"]
+            span_rows = grouped.get((did, metric), [])
+            pts = _resample([r for r in span_rows if r["ts_from"] >= since],
+                            3 * config.WINDOW_MS)
+            hist = _resample([r for r in span_rows if r["ts_from"] <= since], 3_600_000)
+            t = _trend_from_points(metric, pts, hist, info)
+            if not t["points"]:
+                continue
+            pct = (t["delta"] / t["baseline"] * 100) if t["baseline"] else 0.0
+            z_max = max((abs(p["z"]) for p in t["points"]), default=0.0)
+            # 相对变化与统计显著性取大的那个：绝对值大小不该决定谁上榜
+            score = max(abs(pct), z_max * 5)
+            if best is None or score > best["score"]:
+                best = {"score": score, "pct": pct, "z_max": z_max, **t}
+        # 都在基线附近就直说，不硬凑一条
+        result = _finding_sentence(best) if best and best["score"] >= 2 else None
+        _FINDING_CACHE[did] = (now, result)
+        out[did] = result
+    return out
+
+
+def finding(device_id: str) -> dict[str, Any] | None:
+    """该设备最近 24h 最值得说的一句话。"""
+    return findings_for([device_id]).get(device_id)
 
 
 def build_report() -> dict[str, Any]:
@@ -265,8 +333,10 @@ def insufficient() -> dict[str, Any]:
 def overview() -> dict[str, Any]:
     now = store.now_ms()
     devs = store.devices()
-    online = sum(1 for d in devs if d["online"])
+    # 在线 = 有数据（online）或有心跳（connected）；「有数据」单独用 devices_with_data 暴露。
     connected = sum(1 for d in devs if d.get("link_state") == "connected")
+    online = sum(1 for d in devs if d.get("link_state") in ("online", "connected"))
+    with_data = sum(1 for d in devs if d["online"])
     day_ago = now - 24 * 3_600_000
     with store.connect() as conn:
         batches_24h = conn.execute(
@@ -322,12 +392,13 @@ def overview() -> dict[str, Any]:
     status = "critical" if critical else "notice" if notice else "ok"
 
     # 一台设备一条，带上设备名：前端按设备分行，否则三行看起来是同一句话
+    finding_map = findings_for([lane["device_id"] for lane in lanes])
     findings = []
     for lane in lanes:
-        f = finding(lane["device_id"])
+        f = finding_map.get(lane["device_id"])
         if f:
-            f["device_id"] = lane["device_id"]
-            f["device_name"] = lane["name"]
+            # 拷贝一份再补设备名：_FINDING_CACHE 里存的是纯结论，不能被就地改写
+            f = {**f, "device_id": lane["device_id"], "device_name": lane["name"]}
             findings.append(f)
     out = {
         "status": {
@@ -343,6 +414,7 @@ def overview() -> dict[str, Any]:
         "edge_id": config.EDGE_ID, "edge_name": config.EDGE_NAME,
         "demo": config.DEMO, "generated_at": now,
         "devices_total": len(devs), "devices_online": online,
+        "devices_with_data": with_data,
         "devices_connected": connected,
         "batches_24h": batches_24h, "advice_24h": advice_24h, "alerts_24h": alerts,
         "batches_prev_24h": batches_prev, "advice_prev_24h": advice_prev,

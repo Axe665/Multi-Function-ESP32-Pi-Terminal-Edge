@@ -27,7 +27,11 @@ const DURATIONS = [
 ]
 
 const key = (a) => a.alert_key || `${a.device_id}:${a.metric}:${a.ts_from}`
-const rows = () => (props.limit ? props.alerts.slice(0, props.limit) : props.alerts)
+// 只展示待处理：确认/静音后立刻从列表移出，而不是继续占着位置。
+const rows = () => {
+  const open = props.alerts.filter((a) => a.state === 'pending' || a.state === 'muted')
+  return props.limit ? open.slice(0, props.limit) : open
+}
 
 function ago(ms) {
   if (!ms) return '没有上报过'

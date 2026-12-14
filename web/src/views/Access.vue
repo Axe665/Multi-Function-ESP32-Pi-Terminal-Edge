@@ -20,6 +20,23 @@ const { theme } = useTheme()
 const tk = computed(() => chartTokens(theme.value))
 
 const linkLabel = { wifi: 'Wi-Fi', ethernet: '有线', offline: '离线', unknown: '未知' }
+// 端 status 里的 agg.reason：连上了但没数据时，把原因直接写在状态行里，
+// 否则「已连接 · 暂无数据」分不清是 k 不足、样本不足还是还没模块数据。
+const AGG_REASON = {
+  k_too_small: '人数不足',
+  samples_too_small: '样本不足',
+  pending_too_small: '新增样本不足',
+  no_samples: '暂无样本',
+}
+function stateLine(d) {
+  if (!d.paired) return '未接入'
+  if (d.link_state === 'online') return '在线'
+  if (d.link_state === 'awaiting') return '等待心跳'
+  if (d.link_state === 'offline') return '离线'
+  if (d.agg && d.agg.enabled === false) return '已连接 · 暂无数据（聚合已关闭）'
+  const reason = AGG_REASON[d.agg?.reason]
+  return reason ? `已连接 · 暂无数据（${reason}）` : '已连接 · 暂无数据'
+}
 const devices = computed(() => disc.value?.devices || [])
 const paired = computed(() => devices.value.filter((d) => d.paired).length)
 const expiring = computed(() => certs.value.filter((c) => c.expiring).length)
@@ -108,6 +125,17 @@ async function makeWifi() {
   }
 }
 
+async function unbind(d) {
+  if (!window.confirm(`解绑 ${d.device_id}？会吊销证书并删除登记，端需要重新配对。`)) return
+  try {
+    await api(`/devices/${encodeURIComponent(d.device_id)}`, { method: 'DELETE' })
+    toast(`已解绑 ${d.device_id}`)
+    await load()
+  } catch (e) {
+    error.value = e.message
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -154,11 +182,15 @@ onMounted(load)
             </td>
             <td>{{ d.model || '—' }}</td>
             <td class="md-mono">{{ d.fw || '—' }}</td>
-            <td>{{ linkLabel[d.link] || '未知' }}</td>
+            <td>{{ d.link === 'wifi' ? 'Wi-Fi' : d.link === 'ethernet' ? '有线' : '未知' }}</td>
             <td>
               <span class="md-chip" :class="d.paired ? 'md-chip--ok' : 'md-chip--warn'">
                 {{ d.paired ? '已配对' : '待配对' }}
               </span>
+              <div class="md-muted small state-line">
+                {{ stateLine(d) }}
+              </div>
+              <button v-if="d.paired" class="unbind-link" @click="unbind(d)">解绑</button>
             </td>
           </tr>
           <tr v-if="!devices.length"><td colspan="5" class="md-muted">没有发现任何终端。</td></tr>
@@ -261,6 +293,17 @@ onMounted(load)
 </template>
 
 <style scoped>
+.unbind-link {
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--md-error);
+  font: var(--md-label-small);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.unbind-link:hover { opacity: 0.75; }
 .error { color: var(--md-error); max-width: var(--content-max); margin: 0 auto var(--space-3); }
 .steps {
   margin: var(--space-3) 0 0;

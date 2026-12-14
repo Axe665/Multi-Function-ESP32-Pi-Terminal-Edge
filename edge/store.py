@@ -1,10 +1,12 @@
 """SQLite 存储层。单机演示用 SQLite WAL；表结构与 docs 里的 DDL 一一对应。"""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from statistics import median
@@ -24,7 +26,8 @@ CREATE TABLE IF NOT EXISTS devices (
   fw          TEXT,
   modules_json TEXT,
   paired_at   INTEGER,
-  link        TEXT
+  link        TEXT,
+  agg_json    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS telemetry (
@@ -226,23 +229,55 @@ def _driver():
     return cipher
 
 
+_thread_conn = threading.local()
+
+
 @contextmanager
 def connect():
+    """线程内复用 SQLCipher 连接。
+
+    每建一次连接都要重跑 KDF（~80 ms），而 overview 一次请求有二十多次查询；
+    逐查询新建连接时冷启动 3 秒以上，热缓存也救不了首屏。这里按线程缓存连接，
+    换库路径 / 换密钥 / 库文件被替换（inode 变了）时自动重开。
+    """
     config.ensure_dirs()
     _ensure_key()
     driver = _driver()
-    conn = driver.connect(str(config.DB_PATH), timeout=10)
-    if config.DB_KEY:
-        conn.execute(f"PRAGMA key='{config.DB_KEY.replace(chr(39), '')}'")
-    # sqlcipher3 的 Row 与 sqlite3.Row 不通用，跟着驱动走
-    conn.row_factory = driver.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
+    path = str(config.DB_PATH)
+    key = config.DB_KEY or ""
+    try:
+        inode = os.stat(path).st_ino
+    except OSError:
+        inode = None
+    slot = getattr(_thread_conn, "slot", None)
+    if (slot is not None and slot["driver"] is driver and slot["path"] == path
+            and slot["key"] == key and slot["inode"] == inode):
+        conn = slot["conn"]
+    else:
+        if slot is not None:
+            try:
+                slot["conn"].close()
+            except Exception:
+                pass
+        conn = driver.connect(path, timeout=10)
+        if key:
+            conn.execute(f"PRAGMA key='{key.replace(chr(39), '')}'")
+        # sqlcipher3 的 Row 与 sqlite3.Row 不通用，跟着驱动走
+        conn.row_factory = driver.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        _thread_conn.slot = {"driver": driver, "path": path, "key": key,
+                             "inode": inode, "conn": conn}
     try:
         yield conn
         conn.commit()
-    finally:
-        conn.close()
+    except BaseException:
+        # 复用的连接不能把半截事务留给下一次请求
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
 
 
 def init_db() -> None:
@@ -278,6 +313,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "last_status_at" not in dev_cols:
         # 服务端收到 status 心跳的时刻，只用于界面区分「连上了但没数据」。
         conn.execute("ALTER TABLE devices ADD COLUMN last_status_at INTEGER")
+    if "agg_json" not in dev_cols:
+        # 端自述的聚合状态（优先看 status 里的 agg 字段）。
+        conn.execute("ALTER TABLE devices ADD COLUMN agg_json TEXT")
 
 
 # ---------------------------------------------------------------- 设备
@@ -347,19 +385,37 @@ def devices() -> list[dict[str, Any]]:
         d = dict(r)
         d["modules"] = json.loads(d.pop("modules_json") or "[]")
         d["link"] = d.get("link") or "unknown"
+        raw_agg = d.pop("agg_json", None)
+        try:
+            d["agg"] = json.loads(raw_agg) if raw_agg else None
+        except (TypeError, ValueError):
+            d["agg"] = None
         seen = d.get("last_ingest_at") or d["last_seen"]
-        d["online"] = bool(seen) and now_ms() - seen < 3 * config.WINDOW_MS
-        # 三态：online（有数据）；connected（收到过心跳但没数据，常见于端刚上线、
-        # 模块还没产出测量值）；offline。窗口按心跳间隔（5 分钟）放宽到 30 分钟。
+        data_fresh = bool(seen) and now_ms() - seen < 3 * config.WINDOW_MS
         hb = d.get("last_status_at")
-        if d["online"]:
+        # 心跳每 60 s 一条，丢 5 分钟就算掉线；但「从未收到过心跳」不是掉线，
+        # 是刚配对还没等到第一条 status（awaiting），不能显示成离线。
+        hb_fresh = bool(hb) and now_ms() - hb < config.WINDOW_MS
+        d["online"] = data_fresh
+        if data_fresh and (hb is None or hb_fresh):
             d["link_state"] = "online"
-        elif hb and now_ms() - hb < 6 * config.WINDOW_MS:
+        elif hb_fresh:
             d["link_state"] = "connected"
-        else:
+        elif hb or seen:
+            # 收到过心跳或收到过数据，但现在都过期了 → 真掉线
             d["link_state"] = "offline"
+        else:
+            # 刚配对，既没有心跳也没有过数据 → 等待首条心跳，不是离线
+            d["link_state"] = "awaiting"
         out.append(d)
     return out
+
+
+def delete_device(device_id: str) -> None:
+    """解绑时只删设备登记；历史批次保留，便于事后追溯。"""
+    with connect() as conn:
+        conn.execute("DELETE FROM devices WHERE device_id=?", (device_id,))
+        conn.commit()
 
 
 def device(device_id: str) -> dict[str, Any] | None:
@@ -445,7 +501,8 @@ def snapshot(keep: int = 7) -> str | None:
     return name.name
 
 
-def set_status(device_id: str, fw: str | None, queue_depth: int | None) -> None:
+def set_status(device_id: str, fw: str | None, queue_depth: int | None,
+               agg: dict[str, Any] | None = None) -> None:
     sets, args = [], []
     if fw:
         sets.append("fw=?")
@@ -453,6 +510,9 @@ def set_status(device_id: str, fw: str | None, queue_depth: int | None) -> None:
     if queue_depth is not None:
         sets.append("queue_depth=?")
         args.append(queue_depth)
+    if agg is not None:
+        sets.append("agg_json=?")
+        args.append(json.dumps(agg, ensure_ascii=False))
     if not sets:
         return
     with connect() as conn:
@@ -510,6 +570,25 @@ def counters() -> dict[str, int]:
         return {r["key"]: r["value"] for r in conn.execute("SELECT * FROM counters")}
 
 
+def aggregates_span(device_ids: list[str], ts_from: int, ts_to: int) -> list[dict[str, Any]]:
+    """一次连接取多台设备在一段时间内的全部 5 分钟聚合点（批量 trend 用）。
+
+    每开一次 SQLCipher 连接都要重跑 KDF（~80 ms），逐设备×逐指标查 7 天
+    数据会把 overview 拖到 7 s 以上；这里一条 SQL 取回后在内存分桶。
+    """
+    if not device_ids:
+        return []
+    marks = ",".join("?" * len(device_ids))
+    with connect() as conn:
+        rows = conn.execute(
+            f"""SELECT device_id, metric, ts_from, mean, z, k, n_subjects
+                FROM aggregates WHERE device_id IN ({marks}) AND ts_from>=? AND ts_from<=?
+                ORDER BY device_id, metric, ts_from""",
+            (*device_ids, ts_from, ts_to),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def series(device_id: str, metric: str, ts_from: int, ts_to: int,
            step_ms: int) -> list[dict[str, Any]]:
     """按 step 重采样（均值），返回 [{ts, mean, k, n_subjects, z}]。"""
@@ -549,10 +628,18 @@ def latest_aggregates(device_id: str | None = None) -> list[dict[str, Any]]:
 
 
 def heatmap(device_id: str, metric: str, since_ms: int) -> list[dict[str, Any]]:
+    # device/metric 传 "all" 或空串 = 不过滤该维度，前端「全部设备 × 全部指标」用。
+    where = ["ts_from>=?"]
+    args: list[Any] = [since_ms]
+    if device_id and device_id != "all":
+        where.append("device_id=?")
+        args.append(device_id)
+    if metric and metric != "all":
+        where.append("metric=?")
+        args.append(metric)
     with connect() as conn:
         rows = conn.execute(
-            "SELECT ts_from, z, mean FROM aggregates WHERE device_id=? AND metric=? AND ts_from>=?",
-            (device_id, metric, since_ms),
+            "SELECT ts_from, z, mean FROM aggregates WHERE " + " AND ".join(where), args
         ).fetchall()
     cells: dict[tuple[int, int], list] = {}
     for r in rows:
@@ -691,6 +778,9 @@ def _alert_states() -> dict[tuple[str, str, int], dict[str, Any]]:
                 for r in conn.execute("SELECT * FROM alert_state")}
 
 
+_FEED_CACHE: dict[str, Any] = {"key": None, "ts": 0, "rows": None}
+
+
 def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict[str, Any]]:
     """一条告警 = 一段连续越界的窗口，而不是每个窗口一条。
 
@@ -699,6 +789,29 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
     已恢复在读取时按后续窗口算，不落库。
     """
     now = at if at is not None else now_ms()
+    # 全量 7 天 z 计算要几十秒（800+ 条），但告警只随批次变化。缓存 30 秒，
+    # 让前端「确认」后的刷新、页面轮询不会每次重算。
+    #
+    # key 的坑：下面 for 循环里的 `key` 是「当前 device/metric」，若共用同一个变量，
+    # 缓存写入时会被覆盖成最后一个 (device, metric)——空结果时又保持入口值，于是
+    # 同分钟内下一次请求会命中「旧结果/空结果」，确认后刷新也看不到新状态。
+    # 这里用独立的 cache_key，并拼上 aggregates 与 alert_state 的轻量指纹：
+    # 新批次落库、确认、静音都会立刻让缓存失效，不用等 30 秒。
+    cache_key: tuple[Any, ...] | None = None
+    if at is None:
+        with connect() as conn:
+            agg_fp = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(ts_from), 0) FROM aggregates WHERE ts_from>=?",
+                (since_ms,)).fetchone()
+            state_fp = conn.execute(
+                "SELECT COUNT(*),"
+                " COALESCE(SUM(COALESCE(acked_at, 0)), 0),"
+                " COALESCE(SUM(COALESCE(muted_until, 0)), 0),"
+                " COALESCE(SUM(COALESCE(updated_at, 0)), 0)"
+                " FROM alert_state").fetchone()
+        cache_key = (stale_ms, since_ms // 60_000, tuple(agg_fp), tuple(state_fp))
+        if _FEED_CACHE["key"] == cache_key and now - _FEED_CACHE["ts"] < 30_000:
+            return copy.deepcopy(_FEED_CACHE["rows"])
     with connect() as conn:
         rows = conn.execute(
             """SELECT device_id, metric, ts_from, mean, z, k FROM aggregates
@@ -739,8 +852,15 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
             }
             runs.append(cur)
 
-    # 数据过期本身就是一条严重告警：没有上报比数值漂移更需要处理
+    # 数据过期本身就是一条严重告警：没有上报比数值漂移更需要处理。
+    # connected（有心跳、无数据）不算掉线：端刚上线/还在等模块产出时，
+    # 报「掉线」会误导演示与运维；页面用 devices_connected 显示
+    # 「已连接 · 暂无数据」，只有真正 offline（心跳也没有）才产生 stale。
     for d in devices():
+        # connected（有心跳没数据）与 awaiting（刚配对准没见过心跳）都不是掉线，
+        # 只有曾收到心跳、现在心跳断了的 offline 才报数据过期。
+        if d.get("link_state") in ("connected", "awaiting"):
+            continue
         # 刚登记的设备 last_seen 还是 NULL，拿 0 去比等于「1970 年起就没上过报」，
         # 一配对就冒 critical。退回配对时间，连它都没有就不报。
         last = d["last_seen"] or d.get("paired_at") or 0
@@ -770,6 +890,8 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
     order = {"critical": 0, "notice": 1}
     rank = {"pending": 0, "acked": 1, "muted": 2, "resolved": 3}
     runs.sort(key=lambda a: (rank[a["state"]], order[a["severity"]], -a["ts_from"]))
+    if at is None:
+        _FEED_CACHE.update(key=cache_key, ts=now, rows=copy.deepcopy(runs))
     return runs
 
 
@@ -784,6 +906,7 @@ def ack_alert(device_id: str, metric: str, ts_from: int, actor: str) -> None:
                  updated_at=excluded.updated_at""",
             (device_id, metric, ts_from, now, actor, now))
     audit_action(actor, "alert.ack", f"{device_id}/{metric}", {"ts_from": ts_from})
+    _FEED_CACHE["key"] = None
 
 
 def mute_alert(device_id: str, metric: str, ts_from: int, until: int,
@@ -800,6 +923,7 @@ def mute_alert(device_id: str, metric: str, ts_from: int, until: int,
             (device_id, metric, ts_from, until, reason, actor, now))
     audit_action(actor, "alert.mute", f"{device_id}/{metric}",
                  {"ts_from": ts_from, "until": until, "reason": reason})
+    _FEED_CACHE["key"] = None
 
 
 def unmute_alert(device_id: str, metric: str, ts_from: int) -> None:
@@ -809,6 +933,7 @@ def unmute_alert(device_id: str, metric: str, ts_from: int) -> None:
                WHERE device_id=? AND metric=? AND ts_from=?""",
             (now_ms(), device_id, metric, ts_from))
     audit_action("admin", "alert.unmute", f"{device_id}/{metric}", {"ts_from": ts_from})
+    _FEED_CACHE["key"] = None
 
 
 # ---------------------------------------------------------------- 词频
