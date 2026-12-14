@@ -1,6 +1,7 @@
 """SQLite 存储层。单机演示用 SQLite WAL；表结构与 docs 里的 DDL 一一对应。"""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import secrets
@@ -362,6 +363,13 @@ def devices() -> list[dict[str, Any]]:
     return out
 
 
+def delete_device(device_id: str) -> None:
+    """解绑时只删设备登记；历史批次保留，便于事后追溯。"""
+    with connect() as conn:
+        conn.execute("DELETE FROM devices WHERE device_id=?", (device_id,))
+        conn.commit()
+
+
 def device(device_id: str) -> dict[str, Any] | None:
     return next((d for d in devices() if d["device_id"] == device_id), None)
 
@@ -549,10 +557,18 @@ def latest_aggregates(device_id: str | None = None) -> list[dict[str, Any]]:
 
 
 def heatmap(device_id: str, metric: str, since_ms: int) -> list[dict[str, Any]]:
+    # device/metric 传 "all" 或空串 = 不过滤该维度，前端「全部设备 × 全部指标」用。
+    where = ["ts_from>=?"]
+    args: list[Any] = [since_ms]
+    if device_id and device_id != "all":
+        where.append("device_id=?")
+        args.append(device_id)
+    if metric and metric != "all":
+        where.append("metric=?")
+        args.append(metric)
     with connect() as conn:
         rows = conn.execute(
-            "SELECT ts_from, z, mean FROM aggregates WHERE device_id=? AND metric=? AND ts_from>=?",
-            (device_id, metric, since_ms),
+            "SELECT ts_from, z, mean FROM aggregates WHERE " + " AND ".join(where), args
         ).fetchall()
     cells: dict[tuple[int, int], list] = {}
     for r in rows:
@@ -691,6 +707,9 @@ def _alert_states() -> dict[tuple[str, str, int], dict[str, Any]]:
                 for r in conn.execute("SELECT * FROM alert_state")}
 
 
+_FEED_CACHE: dict[str, Any] = {"key": None, "ts": 0, "rows": None}
+
+
 def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict[str, Any]]:
     """一条告警 = 一段连续越界的窗口，而不是每个窗口一条。
 
@@ -699,6 +718,12 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
     已恢复在读取时按后续窗口算，不落库。
     """
     now = at if at is not None else now_ms()
+    # 全量 7 天 z 计算要几十秒（800+ 条），但告警只随批次变化。缓存 30 秒，
+    # 让前端「确认」后的刷新、页面轮询不会每次重算。
+    if at is None:
+        key = (since_ms, stale_ms)
+        if _FEED_CACHE["key"] == key and now - _FEED_CACHE["ts"] < 30_000:
+            return copy.deepcopy(_FEED_CACHE["rows"])
     with connect() as conn:
         rows = conn.execute(
             """SELECT device_id, metric, ts_from, mean, z, k FROM aggregates
@@ -775,6 +800,8 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
     order = {"critical": 0, "notice": 1}
     rank = {"pending": 0, "acked": 1, "muted": 2, "resolved": 3}
     runs.sort(key=lambda a: (rank[a["state"]], order[a["severity"]], -a["ts_from"]))
+    if at is None:
+        _FEED_CACHE.update(key=key, ts=now, rows=copy.deepcopy(runs))
     return runs
 
 

@@ -108,6 +108,17 @@ async function makeWifi() {
   }
 }
 
+async function unbind(d) {
+  if (!window.confirm(`解绑 ${d.device_id}？会吊销证书并删除登记，端需要重新配对。`)) return
+  try {
+    await api(`/devices/${encodeURIComponent(d.device_id)}`, { method: 'DELETE' })
+    toast(`已解绑 ${d.device_id}`)
+    await load()
+  } catch (e) {
+    error.value = e.message
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -162,6 +173,7 @@ onMounted(load)
               <div class="md-muted small state-line">
                 {{ d.paired ? (d.link_state === 'online' ? '在线' : d.link_state === 'connected' ? '已连接 · 暂无数据' : '离线') : '未接入' }}
               </div>
+              <button v-if="d.paired" class="md-btn unbind" @click="unbind(d)">解绑</button>
             </td>
           </tr>
           <tr v-if="!devices.length"><td colspan="5" class="md-muted">没有发现任何终端。</td></tr>

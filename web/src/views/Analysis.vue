@@ -25,9 +25,10 @@ const Z_MAX = 2.5
 
 async function loadDevices() {
   devices.value = await api('/devices')
-  device.value = devices.value[0]?.device_id || ''
-  metrics.value = devices.value[0]?.metrics || []
-  metric.value = metrics.value[0]?.metric || ''
+  // 默认「全部设备 × 全部指标」：后端 /heatmap 支持 all，打开就有整体热力。
+  device.value = 'all'
+  metrics.value = []
+  metric.value = 'all'
 }
 
 async function loadHeat() {
@@ -55,9 +56,14 @@ onMounted(async () => {
 })
 
 watch(device, (v) => {
+  if (v === 'all') {
+    metrics.value = []
+    metric.value = 'all'
+    return
+  }
   const d = devices.value.find((x) => x.device_id === v)
   metrics.value = d?.metrics || []
-  metric.value = metrics.value[0]?.metric || ''
+  metric.value = metrics.value[0]?.metric || 'all'
 })
 watch([device, metric], loadHeat)
 
@@ -209,12 +215,14 @@ const wordOption = computed(() => {
     <label class="md-field pick">
       <span>设备</span>
       <select v-model="device">
+        <option value="all">全部设备</option>
         <option v-for="d in devices" :key="d.device_id" :value="d.device_id">{{ d.name }}</option>
       </select>
     </label>
     <label class="md-field pick">
       <span>指标</span>
       <select v-model="metric">
+        <option value="all">全部指标</option>
         <option v-for="m in metrics" :key="m.metric" :value="m.metric">{{ m.label }}</option>
       </select>
     </label>
