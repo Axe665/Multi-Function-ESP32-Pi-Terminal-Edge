@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from statistics import median
@@ -227,23 +228,55 @@ def _driver():
     return cipher
 
 
+_thread_conn = threading.local()
+
+
 @contextmanager
 def connect():
+    """线程内复用 SQLCipher 连接。
+
+    每建一次连接都要重跑 KDF（~80 ms），而 overview 一次请求有二十多次查询；
+    逐查询新建连接时冷启动 3 秒以上，热缓存也救不了首屏。这里按线程缓存连接，
+    换库路径 / 换密钥 / 库文件被替换（inode 变了）时自动重开。
+    """
     config.ensure_dirs()
     _ensure_key()
     driver = _driver()
-    conn = driver.connect(str(config.DB_PATH), timeout=10)
-    if config.DB_KEY:
-        conn.execute(f"PRAGMA key='{config.DB_KEY.replace(chr(39), '')}'")
-    # sqlcipher3 的 Row 与 sqlite3.Row 不通用，跟着驱动走
-    conn.row_factory = driver.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
+    path = str(config.DB_PATH)
+    key = config.DB_KEY or ""
+    try:
+        inode = os.stat(path).st_ino
+    except OSError:
+        inode = None
+    slot = getattr(_thread_conn, "slot", None)
+    if (slot is not None and slot["driver"] is driver and slot["path"] == path
+            and slot["key"] == key and slot["inode"] == inode):
+        conn = slot["conn"]
+    else:
+        if slot is not None:
+            try:
+                slot["conn"].close()
+            except Exception:
+                pass
+        conn = driver.connect(path, timeout=10)
+        if key:
+            conn.execute(f"PRAGMA key='{key.replace(chr(39), '')}'")
+        # sqlcipher3 的 Row 与 sqlite3.Row 不通用，跟着驱动走
+        conn.row_factory = driver.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        _thread_conn.slot = {"driver": driver, "path": path, "key": key,
+                             "inode": inode, "conn": conn}
     try:
         yield conn
         conn.commit()
-    finally:
-        conn.close()
+    except BaseException:
+        # 复用的连接不能把半截事务留给下一次请求
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
 
 
 def init_db() -> None:
@@ -518,6 +551,25 @@ def counters() -> dict[str, int]:
         return {r["key"]: r["value"] for r in conn.execute("SELECT * FROM counters")}
 
 
+def aggregates_span(device_ids: list[str], ts_from: int, ts_to: int) -> list[dict[str, Any]]:
+    """一次连接取多台设备在一段时间内的全部 5 分钟聚合点（批量 trend 用）。
+
+    每开一次 SQLCipher 连接都要重跑 KDF（~80 ms），逐设备×逐指标查 7 天
+    数据会把 overview 拖到 7 s 以上；这里一条 SQL 取回后在内存分桶。
+    """
+    if not device_ids:
+        return []
+    marks = ",".join("?" * len(device_ids))
+    with connect() as conn:
+        rows = conn.execute(
+            f"""SELECT device_id, metric, ts_from, mean, z, k, n_subjects
+                FROM aggregates WHERE device_id IN ({marks}) AND ts_from>=? AND ts_from<=?
+                ORDER BY device_id, metric, ts_from""",
+            (*device_ids, ts_from, ts_to),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def series(device_id: str, metric: str, ts_from: int, ts_to: int,
            step_ms: int) -> list[dict[str, Any]]:
     """按 step 重采样（均值），返回 [{ts, mean, k, n_subjects, z}]。"""
@@ -720,9 +772,26 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
     now = at if at is not None else now_ms()
     # 全量 7 天 z 计算要几十秒（800+ 条），但告警只随批次变化。缓存 30 秒，
     # 让前端「确认」后的刷新、页面轮询不会每次重算。
+    #
+    # key 的坑：下面 for 循环里的 `key` 是「当前 device/metric」，若共用同一个变量，
+    # 缓存写入时会被覆盖成最后一个 (device, metric)——空结果时又保持入口值，于是
+    # 同分钟内下一次请求会命中「旧结果/空结果」，确认后刷新也看不到新状态。
+    # 这里用独立的 cache_key，并拼上 aggregates 与 alert_state 的轻量指纹：
+    # 新批次落库、确认、静音都会立刻让缓存失效，不用等 30 秒。
+    cache_key: tuple[Any, ...] | None = None
     if at is None:
-        key = (since_ms, stale_ms)
-        if _FEED_CACHE["key"] == key and now - _FEED_CACHE["ts"] < 30_000:
+        with connect() as conn:
+            agg_fp = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(ts_from), 0) FROM aggregates WHERE ts_from>=?",
+                (since_ms,)).fetchone()
+            state_fp = conn.execute(
+                "SELECT COUNT(*),"
+                " COALESCE(SUM(COALESCE(acked_at, 0)), 0),"
+                " COALESCE(SUM(COALESCE(muted_until, 0)), 0),"
+                " COALESCE(SUM(COALESCE(updated_at, 0)), 0)"
+                " FROM alert_state").fetchone()
+        cache_key = (stale_ms, since_ms // 60_000, tuple(agg_fp), tuple(state_fp))
+        if _FEED_CACHE["key"] == cache_key and now - _FEED_CACHE["ts"] < 30_000:
             return copy.deepcopy(_FEED_CACHE["rows"])
     with connect() as conn:
         rows = conn.execute(
@@ -801,7 +870,7 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
     rank = {"pending": 0, "acked": 1, "muted": 2, "resolved": 3}
     runs.sort(key=lambda a: (rank[a["state"]], order[a["severity"]], -a["ts_from"]))
     if at is None:
-        _FEED_CACHE.update(key=key, ts=now, rows=copy.deepcopy(runs))
+        _FEED_CACHE.update(key=cache_key, ts=now, rows=copy.deepcopy(runs))
     return runs
 
 
@@ -816,6 +885,7 @@ def ack_alert(device_id: str, metric: str, ts_from: int, actor: str) -> None:
                  updated_at=excluded.updated_at""",
             (device_id, metric, ts_from, now, actor, now))
     audit_action(actor, "alert.ack", f"{device_id}/{metric}", {"ts_from": ts_from})
+    _FEED_CACHE["key"] = None
 
 
 def mute_alert(device_id: str, metric: str, ts_from: int, until: int,
@@ -832,6 +902,7 @@ def mute_alert(device_id: str, metric: str, ts_from: int, until: int,
             (device_id, metric, ts_from, until, reason, actor, now))
     audit_action(actor, "alert.mute", f"{device_id}/{metric}",
                  {"ts_from": ts_from, "until": until, "reason": reason})
+    _FEED_CACHE["key"] = None
 
 
 def unmute_alert(device_id: str, metric: str, ts_from: int) -> None:
@@ -841,6 +912,7 @@ def unmute_alert(device_id: str, metric: str, ts_from: int) -> None:
                WHERE device_id=? AND metric=? AND ts_from=?""",
             (now_ms(), device_id, metric, ts_from))
     audit_action("admin", "alert.unmute", f"{device_id}/{metric}", {"ts_from": ts_from})
+    _FEED_CACHE["key"] = None
 
 
 # ---------------------------------------------------------------- 词频

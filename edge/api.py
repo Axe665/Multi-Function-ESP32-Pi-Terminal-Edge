@@ -321,9 +321,19 @@ def pair_codes() -> list[dict[str, Any]]:
 
 # ---------------------------------------------------------------- 查询
 
+_OVERVIEW_CACHE: dict[str, Any] = {"ts": 0, "data": None}
+
+
 @router.get("/overview", dependencies=admin)
 def overview() -> dict[str, Any]:
-    return analysis.overview()
+    # overview 里 findings 是 4 台设备 × 每指标 7 天 trend（几十次 SQLCipher 查询）。
+    # 页面 20 秒轮询一次，短缓存 15 秒，切换页面不再每次等 10 秒。
+    now = time.time() * 1000
+    if _OVERVIEW_CACHE["data"] is not None and now - _OVERVIEW_CACHE["ts"] < 15_000:
+        return _OVERVIEW_CACHE["data"]
+    data = analysis.overview()
+    _OVERVIEW_CACHE.update(ts=now, data=data)
+    return data
 
 
 @router.get("/metrics", dependencies=admin)
@@ -332,8 +342,15 @@ def metric_catalog() -> list[dict[str, Any]]:
     return catalog.all_labels()
 
 
+_DEVICES_CACHE: dict[str, Any] = {"ts": 0, "data": None}
+
+
 @router.get("/devices", dependencies=admin)
 def devices() -> list[dict[str, Any]]:
+    # 每台设备一次 latest_aggregates（N+1），列表页轮询频繁；缓存 10 秒。
+    now = time.time() * 1000
+    if _DEVICES_CACHE["data"] is not None and now - _DEVICES_CACHE["ts"] < 10_000:
+        return _DEVICES_CACHE["data"]
     out = []
     for d in store.devices():
         latest = store.latest_aggregates(d["device_id"]) if _group_on() else []
@@ -347,6 +364,7 @@ def devices() -> list[dict[str, Any]]:
                         "module_id": a["module_id"], "mean": a["mean"], "z": a["z"],
                         "k": a["k"], "ts": a["ts_from"],
                     } for a in latest]})
+    _DEVICES_CACHE.update(ts=now, data=out)
     return out
 
 
