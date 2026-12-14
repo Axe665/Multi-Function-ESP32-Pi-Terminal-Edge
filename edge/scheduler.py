@@ -13,6 +13,24 @@ from typing import Any
 from . import analysis, cloudpush, config, store
 
 
+PRUNE_CHUNK = 5000
+
+
+def _delete_in_chunks(table: str, where: str, args: tuple) -> int:
+    """分批删，每批一个短事务，批间释放写锁，别让一次清理把摄取堵死。"""
+    total = 0
+    while True:
+        with store.connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE rowid IN "
+                f"(SELECT rowid FROM {table} WHERE {where} LIMIT ?)",
+                (*args, PRUNE_CHUNK))
+            n = cur.rowcount
+        total += n
+        if n < PRUNE_CHUNK:
+            return total
+
+
 def prune(retention_days: int) -> dict[str, int]:
     """按天清理：L2 聚合/原始批 retention_days，L3 文本 365 天，其余各有线。"""
     now = store.now_ms()
@@ -21,20 +39,17 @@ def prune(retention_days: int) -> dict[str, int]:
     word_cutoff = analysis.day_of(now - config.WORD_KEEP_DAYS * 86_400_000)
     audit_cutoff = now - config.AUDIT_KEEP_DAYS * 86_400_000
     alert_cutoff = now - config.ALERT_STATE_KEEP_DAYS * 86_400_000
-    with store.connect() as conn:
-        agg = conn.execute("DELETE FROM aggregates WHERE ts_to < ?", (cutoff,)).rowcount
-        tel = conn.execute("DELETE FROM telemetry WHERE ts_to < ?", (cutoff,)).rowcount
-        adv = conn.execute("DELETE FROM advice WHERE created_at < ?", (text_cutoff,)).rowcount
-        words = conn.execute("DELETE FROM word_freq WHERE day < ?", (word_cutoff,)).rowcount
-        audit_rows = conn.execute(
-            "DELETE FROM audit WHERE created_at < ?", (audit_cutoff,)).rowcount
-        alerts = conn.execute(
-            "DELETE FROM alert_state WHERE updated_at < ?", (alert_cutoff,)).rowcount
-        out = conn.execute(
-            "DELETE FROM outbox WHERE sent_at IS NOT NULL AND created_at < ?", (cutoff,)).rowcount
-        expired = conn.execute(
-            "DELETE FROM outbox WHERE sent_at IS NULL AND created_at < ?",
-            (store.now_ms() - store.OUTBOX_MAX_AGE_MS,)).rowcount
+    agg = _delete_in_chunks("aggregates", "ts_to < ?", (cutoff,))
+    tel = _delete_in_chunks("telemetry", "ts_to < ?", (cutoff,))
+    adv = _delete_in_chunks("advice", "created_at < ?", (text_cutoff,))
+    words = _delete_in_chunks("word_freq", "day < ?", (word_cutoff,))
+    audit_rows = _delete_in_chunks("audit", "created_at < ?", (audit_cutoff,))
+    alerts = _delete_in_chunks("alert_state", "updated_at < ?", (alert_cutoff,))
+    out = _delete_in_chunks(
+        "outbox", "sent_at IS NOT NULL AND created_at < ?", (cutoff,))
+    expired = _delete_in_chunks(
+        "outbox", "sent_at IS NULL AND created_at < ?",
+        (store.now_ms() - store.OUTBOX_MAX_AGE_MS,))
     if expired:
         store.bump("outbox_expired", expired)
     counts = {"aggregates": agg, "telemetry": tel, "advice": adv, "word_freq": words,
@@ -94,6 +109,7 @@ def tick(now: int | None = None) -> dict[str, Any]:
 class Scheduler:
     def __init__(self) -> None:
         self.task: asyncio.Task | None = None
+        self.janitor: asyncio.Task | None = None
         self.last: dict[str, Any] = {}
         self.ticks = 0
 
@@ -109,15 +125,18 @@ class Scheduler:
     async def _janitor(self) -> None:
         while True:
             await asyncio.sleep(config.JANITOR_INTERVAL_MS / 1000)
-            retention = store.get_settings().get("retention_days", config.KEEP_DAYS)
-            await asyncio.to_thread(prune, int(retention))
-            await asyncio.to_thread(check_certs)
-            await asyncio.to_thread(snapshot)
+            try:
+                retention = store.get_settings().get("retention_days", config.KEEP_DAYS)
+                await asyncio.to_thread(prune, int(retention))
+                await asyncio.to_thread(check_certs)
+                await asyncio.to_thread(snapshot)
+            except Exception as e:  # noqa: BLE001 —— 后台任务不能把服务带崩
+                print(f"scheduler: janitor failed: {str(e)[:200]}", flush=True)
 
     def start(self) -> None:
         if self.task is None:
             self.task = asyncio.create_task(self._loop())
-            asyncio.create_task(self._janitor())
+            self.janitor = asyncio.create_task(self._janitor())
 
     async def stop(self) -> None:
         if self.task:
@@ -125,6 +144,11 @@ class Scheduler:
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
             self.task = None
+        if self.janitor:
+            self.janitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.janitor
+            self.janitor = None
 
 
 scheduler = Scheduler()

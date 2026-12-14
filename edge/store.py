@@ -1,7 +1,6 @@
 """SQLite 存储层。单机演示用 SQLite WAL；表结构与 docs 里的 DDL 一一对应。"""
 from __future__ import annotations
 
-import copy
 import json
 import os
 import secrets
@@ -40,6 +39,9 @@ CREATE TABLE IF NOT EXISTS telemetry (
   received_at INTEGER NOT NULL,
   UNIQUE(device_id, batch_id)
 );
+CREATE INDEX IF NOT EXISTS ix_tel_ts_from ON telemetry(ts_from);
+CREATE INDEX IF NOT EXISTS ix_tel_dev_ts_from ON telemetry(device_id, ts_from);
+CREATE INDEX IF NOT EXISTS ix_tel_ts_to ON telemetry(ts_to);
 
 CREATE TABLE IF NOT EXISTS aggregates (
   device_id  TEXT NOT NULL,
@@ -56,6 +58,10 @@ CREATE TABLE IF NOT EXISTS aggregates (
   PRIMARY KEY (device_id, metric, ts_from)
 );
 CREATE INDEX IF NOT EXISTS ix_agg_metric ON aggregates(device_id, metric, ts_from);
+CREATE INDEX IF NOT EXISTS ix_agg_ts_from ON aggregates(ts_from);
+CREATE INDEX IF NOT EXISTS ix_agg_ts_to ON aggregates(ts_to);
+CREATE INDEX IF NOT EXISTS ix_agg_dev_ts ON aggregates(device_id, ts_from);
+CREATE INDEX IF NOT EXISTS ix_agg_hot ON aggregates(ts_from, device_id, metric, mean, z, k, n_subjects);
 
 CREATE TABLE IF NOT EXISTS catalog (
   device_id  TEXT NOT NULL,
@@ -81,6 +87,7 @@ CREATE TABLE IF NOT EXISTS advice (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_advice_time ON advice(created_at);
+CREATE INDEX IF NOT EXISTS ix_advice_dev_time ON advice(device_id, created_at);
 
 CREATE TABLE IF NOT EXISTS word_freq (
   day   TEXT NOT NULL,
@@ -95,8 +102,11 @@ CREATE TABLE IF NOT EXISTS outbox (
   payload    TEXT NOT NULL,
   sent_at    INTEGER,
   attempts   INTEGER NOT NULL DEFAULT 0,
-  last_error TEXT
+  last_error TEXT,
+  next_at    INTEGER
 );
+CREATE INDEX IF NOT EXISTS ix_outbox_sent_time ON outbox(sent_at, created_at);
+CREATE INDEX IF NOT EXISTS ix_outbox_created_at ON outbox(created_at);
 
 CREATE TABLE IF NOT EXISTS audit (
   id         INTEGER PRIMARY KEY,
@@ -106,6 +116,7 @@ CREATE TABLE IF NOT EXISTS audit (
   detail     TEXT,
   created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ix_audit_created_at ON audit(created_at);
 
 CREATE TABLE IF NOT EXISTS alert_state (
   device_id   TEXT NOT NULL,
@@ -118,6 +129,7 @@ CREATE TABLE IF NOT EXISTS alert_state (
   updated_at  INTEGER NOT NULL,
   PRIMARY KEY (device_id, metric, ts_from)
 );
+CREATE INDEX IF NOT EXISTS ix_alert_state_updated ON alert_state(updated_at);
 
 CREATE TABLE IF NOT EXISTS counters (
   key   TEXT PRIMARY KEY,
@@ -230,16 +242,53 @@ def _driver():
 
 
 _thread_conn = threading.local()
+_write_epoch = 0
+_epoch_lock = threading.Lock()
 
 
-@contextmanager
-def connect():
-    """线程内复用 SQLCipher 连接。
+def write_epoch() -> int:
+    """本进程成功提交过写操作的次数（用于短缓存判断数据是否变了）。"""
+    return _write_epoch
 
-    每建一次连接都要重跑 KDF（~80 ms），而 overview 一次请求有二十多次查询；
-    逐查询新建连接时冷启动 3 秒以上，热缓存也救不了首屏。这里按线程缓存连接，
-    换库路径 / 换密钥 / 库文件被替换（inode 变了）时自动重开。
-    """
+
+def is_busy_error(exc: BaseException) -> bool:
+    """连接池超时或 SQLite/SQLCipher busy/locked/OperationalError：可重试。"""
+    if isinstance(exc, TimeoutError):
+        return True
+    return type(exc).__name__ == "OperationalError"
+
+
+def _bump_epoch() -> None:
+    global _write_epoch
+    with _epoch_lock:
+        _write_epoch += 1
+
+
+# ---------------------------------------------------------------- 连接池
+#
+# 每建一次 SQLCipher 连接都要重跑 KDF（~80 ms）。此前按线程缓存连接，
+# AnyIO 线程池有 40 个线程，冷并发突发时会同时创建几十个连接、各自一份
+# page cache，首屏全卡在 KDF 上。现在改成有界连接池：最多 DB_POOL_SIZE
+# 个连接，线程只在一次 with connect()/transaction() 期间借出连接。
+
+_pool_lock = threading.Lock()
+_pool_cond = threading.Condition(_pool_lock)
+_pool_sig: tuple[Any, ...] | None = None
+_pool_gen = 0
+_pool_free: list[Any] = []
+_pool_created = 0
+POOL_WAIT_S = 15.0
+
+
+def _pool_size() -> int:
+    try:
+        n = int(config.DB_POOL_SIZE)
+    except (AttributeError, TypeError, ValueError):
+        n = 8
+    return max(1, min(32, n))
+
+
+def _db_sig() -> tuple[Any, ...]:
     config.ensure_dirs()
     _ensure_key()
     driver = _driver()
@@ -249,35 +298,288 @@ def connect():
         inode = os.stat(path).st_ino
     except OSError:
         inode = None
-    slot = getattr(_thread_conn, "slot", None)
-    if (slot is not None and slot["driver"] is driver and slot["path"] == path
-            and slot["key"] == key and slot["inode"] == inode):
-        conn = slot["conn"]
-    else:
-        if slot is not None:
-            try:
-                slot["conn"].close()
-            except Exception:
-                pass
-        conn = driver.connect(path, timeout=10)
+    return (driver, path, key, inode)
+
+
+def _close_quiet(conn: Any) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _new_conn(sig: tuple[Any, ...]):
+    driver, path, key, _inode = sig
+    conn = driver.connect(path, timeout=10, check_same_thread=False)
+    try:
         if key:
             conn.execute(f"PRAGMA key='{key.replace(chr(39), '')}'")
         # sqlcipher3 的 Row 与 sqlite3.Row 不通用，跟着驱动走
         conn.row_factory = driver.Row
+        conn.execute("PRAGMA busy_timeout=8000")
         conn.execute("PRAGMA journal_mode=WAL")
+        # SQLCipher WAL 默认 synchronous=FULL，每个 commit 一次 fsync；高密度上报
+        # 下改为 NORMAL（WAL 下掉电最多丢最后一个事务，不会损坏库）。
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA foreign_keys=ON")
-        _thread_conn.slot = {"driver": driver, "path": path, "key": key,
-                             "inode": inode, "conn": conn}
-    try:
-        yield conn
-        conn.commit()
     except BaseException:
-        # 复用的连接不能把半截事务留给下一次请求
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        # 建连成功但 PRAGMA/改 key 失败（例如错误密钥）时不能把连接泄漏掉
+        _close_quiet(conn)
         raise
+    return conn
+
+
+def _reset_pool_locked(sig: tuple[Any, ...]) -> int:
+    """调用方须持有 _pool_cond；换库/换密钥时关掉所有空闲旧连接。"""
+    global _pool_sig, _pool_gen, _pool_created
+    if _pool_sig == sig:
+        return _pool_gen
+    _pool_gen += 1
+    _pool_sig = sig
+    for c in _pool_free:
+        _close_quiet(c)
+    _pool_free.clear()
+    _pool_created = 0
+    _pool_cond.notify_all()
+    return _pool_gen
+
+
+def _acquire():
+    global _pool_created
+    deadline = time.monotonic() + POOL_WAIT_S
+    while True:
+        sig = _db_sig()
+        reserve = False
+        with _pool_cond:
+            gen = _reset_pool_locked(sig)
+            max_size = _pool_size()
+            # 配置调小后，多出来的空闲连接顺手裁掉
+            while _pool_created > max_size and _pool_free:
+                _close_quiet(_pool_free.pop())
+                _pool_created -= 1
+            if _pool_free:
+                return _pool_free.pop(), sig, gen
+            if _pool_created < max_size:
+                _pool_created += 1
+                reserve = True
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("数据库连接池繁忙，请稍后重试")
+                _pool_cond.wait(remaining)
+                continue
+        # KDF/建连在锁外做，避免阻塞其他线程复用已就绪连接
+        conn = None
+        try:
+            conn = _new_conn(sig)
+        except BaseException:
+            with _pool_cond:
+                if _pool_gen == gen:
+                    _pool_created = max(0, _pool_created - 1)
+                    _pool_cond.notify()
+            raise
+        with _pool_cond:
+            if _pool_gen != gen:
+                # 建连期间库/密钥变了：这张连接属于旧库，丢弃后重试
+                _close_quiet(conn)
+                continue
+            return conn, sig, gen
+
+
+def _conn_usable(conn: Any) -> bool:
+    try:
+        if getattr(conn, "in_transaction", False):
+            conn.rollback()
+        conn.execute("SELECT 1").fetchone()
+        return True
+    except Exception:
+        return False
+
+
+def _release(conn: Any, sig: tuple[Any, ...], gen: int, broken: bool = False) -> None:
+    global _pool_created
+    if not broken and not _conn_usable(conn):
+        broken = True
+    with _pool_cond:
+        if _pool_gen != gen or _pool_sig != sig or broken:
+            if _pool_gen == gen:
+                _pool_created = max(0, _pool_created - 1)
+                _pool_cond.notify()
+            discard = True
+        else:
+            max_size = _pool_size()
+            if _pool_created > max_size or len(_pool_free) >= max_size:
+                _pool_created = max(0, _pool_created - 1)
+                discard = True
+            else:
+                _pool_free.append(conn)
+                _pool_cond.notify()
+                discard = False
+    if discard:
+        _close_quiet(conn)
+
+
+def warm_pool(n: int | None = None) -> int:
+    """预建最多 n 个连接（默认 min(4, pool_size)），让冷启动并发不再集体跑 KDF。"""
+    global _pool_created
+    size = _pool_size()
+    target = min(size, 4 if n is None else max(0, int(n)))
+    if target <= 0:
+        return 0
+    made = 0
+    while True:
+        sig = _db_sig()
+        with _pool_cond:
+            gen = _reset_pool_locked(sig)
+            if _pool_created >= target or _pool_created >= _pool_size():
+                return made
+            _pool_created += 1
+        try:
+            conn = _new_conn(sig)
+        except BaseException:
+            with _pool_cond:
+                if _pool_gen == gen:
+                    _pool_created = max(0, _pool_created - 1)
+                    _pool_cond.notify()
+            return made
+        with _pool_cond:
+            if _pool_gen != gen:
+                _close_quiet(conn)
+                continue
+            _pool_free.append(conn)
+            _pool_cond.notify()
+        made += 1
+
+
+def close_pool() -> None:
+    """关掉所有空闲连接并重置池（测试/停机用）。"""
+    global _pool_sig, _pool_gen, _pool_created
+    with _pool_cond:
+        _pool_gen += 1
+        _pool_sig = None
+        for c in _pool_free:
+            _close_quiet(c)
+        _pool_free.clear()
+        _pool_created = 0
+        _pool_cond.notify_all()
+
+
+@contextmanager
+def connect():
+    """从有界连接池借一个连接；同线程嵌套的 connect()/transaction() 复用当前连接。"""
+    slot = getattr(_thread_conn, "slot", None)
+    if slot is None:
+        conn, sig, gen = _acquire()
+        _thread_conn.slot = {"conn": conn, "sig": sig, "gen": gen}
+        _thread_conn.depth = 1
+        _thread_conn.save_depth = 0
+        before = conn.total_changes
+        broken = False
+        try:
+            try:
+                yield conn
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception:
+                    broken = True
+                raise
+            else:
+                try:
+                    conn.commit()
+                    if conn.total_changes != before:
+                        _bump_epoch()
+                except BaseException:
+                    broken = True
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+        finally:
+            _thread_conn.slot = None
+            _thread_conn.depth = 0
+            _thread_conn.save_depth = 0
+            _release(conn, sig, gen, broken)
+        return
+    # 嵌套 connect：共享当前连接，不提前 commit/rollback 外层工作
+    _thread_conn.depth = getattr(_thread_conn, "depth", 0) + 1
+    try:
+        yield slot["conn"]
+    finally:
+        _thread_conn.depth = max(0, getattr(_thread_conn, "depth", 1) - 1)
+
+
+@contextmanager
+def transaction():
+    """把多条写操作合并成一个事务；嵌套 connect()/transaction() 复用同一连接。
+
+    最外层成功才 commit，任何异常整体回滚；嵌套 transaction() 用按深度命名的
+    SAVEPOINT，内层异常被外层捕获时只回滚内层。普通 with connect() 语义不变。
+    """
+    slot = getattr(_thread_conn, "slot", None)
+    if slot is None:
+        conn, sig, gen = _acquire()
+        _thread_conn.slot = {"conn": conn, "sig": sig, "gen": gen}
+        _thread_conn.depth = 1
+        _thread_conn.save_depth = 0
+        before = conn.total_changes
+        broken = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception:
+                    broken = True
+                raise
+            else:
+                try:
+                    conn.commit()
+                    if conn.total_changes != before:
+                        _bump_epoch()
+                except BaseException:
+                    broken = True
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+        finally:
+            _thread_conn.slot = None
+            _thread_conn.depth = 0
+            _thread_conn.save_depth = 0
+            _release(conn, sig, gen, broken)
+        return
+
+    conn = slot["conn"]
+    prev_depth = getattr(_thread_conn, "depth", 0)
+    prev_save = getattr(_thread_conn, "save_depth", 0)
+    _thread_conn.depth = prev_depth + 1
+    _thread_conn.save_depth = prev_save + 1
+    sp = f"edge_tx_{prev_save + 1}"
+    try:
+        if not getattr(conn, "in_transaction", False):
+            # 外层 connect() 还没有开始事务：先起一个，RELEASE SAVEPOINT 才不会提前提交
+            conn.execute("BEGIN IMMEDIATE")
+        conn.execute(f"SAVEPOINT {sp}")
+        try:
+            yield conn
+        except BaseException:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                conn.execute(f"RELEASE SAVEPOINT {sp}")
+            except Exception:
+                pass
+            raise
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+    finally:
+        _thread_conn.save_depth = prev_save
+        _thread_conn.depth = prev_depth
 
 
 def init_db() -> None:
@@ -304,6 +606,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "next_at" not in outbox:
         conn.execute("ALTER TABLE outbox ADD COLUMN next_at INTEGER")
         conn.execute("UPDATE outbox SET next_at = created_at WHERE next_at IS NULL")
+    # 旧版本建过但 due_reports 实际用不到，顺手清掉
+    conn.execute("DROP INDEX IF EXISTS ix_outbox_next_at")
     if "queue_depth" not in dev_cols:
         conn.execute("ALTER TABLE devices ADD COLUMN queue_depth INTEGER")
     if "last_ingest_at" not in dev_cols:
@@ -377,49 +681,54 @@ def touch_device(device_id: str, ts: int) -> None:
             (ts, now, device_id))
 
 
+def _device_dict(r: Any, now: int | None = None) -> dict[str, Any]:
+    now = now_ms() if now is None else now
+    d = dict(r)
+    d["modules"] = json.loads(d.pop("modules_json") or "[]")
+    d["link"] = d.get("link") or "unknown"
+    raw_agg = d.pop("agg_json", None)
+    try:
+        d["agg"] = json.loads(raw_agg) if raw_agg else None
+    except (TypeError, ValueError):
+        d["agg"] = None
+    seen = d.get("last_ingest_at") or d["last_seen"]
+    data_fresh = bool(seen) and now - seen < 3 * config.WINDOW_MS
+    hb = d.get("last_status_at")
+    # 心跳每 60 s 一条，丢 5 分钟就算掉线；但「从未收到过心跳」不是掉线，
+    # 是刚配对还没等到第一条 status（awaiting），不能显示成离线。
+    hb_fresh = bool(hb) and now - hb < config.WINDOW_MS
+    d["online"] = data_fresh
+    if data_fresh and (hb is None or hb_fresh):
+        d["link_state"] = "online"
+    elif hb_fresh:
+        d["link_state"] = "connected"
+    elif hb or seen:
+        # 收到过心跳或收到过数据，但现在都过期了 → 真掉线
+        d["link_state"] = "offline"
+    else:
+        # 刚配对，既没有心跳也没有过数据 → 等待首条心跳，不是离线
+        d["link_state"] = "awaiting"
+    return d
+
+
 def devices() -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute("SELECT * FROM devices ORDER BY scene, device_id").fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["modules"] = json.loads(d.pop("modules_json") or "[]")
-        d["link"] = d.get("link") or "unknown"
-        raw_agg = d.pop("agg_json", None)
-        try:
-            d["agg"] = json.loads(raw_agg) if raw_agg else None
-        except (TypeError, ValueError):
-            d["agg"] = None
-        seen = d.get("last_ingest_at") or d["last_seen"]
-        data_fresh = bool(seen) and now_ms() - seen < 3 * config.WINDOW_MS
-        hb = d.get("last_status_at")
-        # 心跳每 60 s 一条，丢 5 分钟就算掉线；但「从未收到过心跳」不是掉线，
-        # 是刚配对还没等到第一条 status（awaiting），不能显示成离线。
-        hb_fresh = bool(hb) and now_ms() - hb < config.WINDOW_MS
-        d["online"] = data_fresh
-        if data_fresh and (hb is None or hb_fresh):
-            d["link_state"] = "online"
-        elif hb_fresh:
-            d["link_state"] = "connected"
-        elif hb or seen:
-            # 收到过心跳或收到过数据，但现在都过期了 → 真掉线
-            d["link_state"] = "offline"
-        else:
-            # 刚配对，既没有心跳也没有过数据 → 等待首条心跳，不是离线
-            d["link_state"] = "awaiting"
-        out.append(d)
-    return out
+    now = now_ms()
+    return [_device_dict(r, now) for r in rows]
 
 
 def delete_device(device_id: str) -> None:
     """解绑时只删设备登记；历史批次保留，便于事后追溯。"""
     with connect() as conn:
         conn.execute("DELETE FROM devices WHERE device_id=?", (device_id,))
-        conn.commit()
 
 
 def device(device_id: str) -> dict[str, Any] | None:
-    return next((d for d in devices() if d["device_id"] == device_id), None)
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM devices WHERE device_id=?",
+                           (device_id,)).fetchone()
+    return _device_dict(row) if row else None
 
 
 # ---------------------------------------------------------------- 批次与聚合
@@ -437,20 +746,24 @@ def insert_batch(device_id: str, batch_id: str, ts_from: int, ts_to: int,
         )
         if cur.rowcount == 0:
             return False
-        for a in aggregates:
-            conn.execute(
+        rows = [(device_id, a["metric"], a["module_id"], ts_from, ts_to,
+                 a["n_subjects"], a["n_samples"], a["mean"], a["slope"], a["z"], a["k"])
+                for a in aggregates]
+        if rows:
+            conn.executemany(
                 """INSERT OR REPLACE INTO aggregates
                    (device_id, metric, module_id, ts_from, ts_to,
                     n_subjects, n_samples, mean, slope, z, k)
                    VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (device_id, a["metric"], a["module_id"], ts_from, ts_to,
-                 a["n_subjects"], a["n_samples"], a["mean"], a["slope"], a["z"], a["k"]),
+                rows,
             )
-        for a in advice:
-            conn.execute(
+        advice_rows = [(device_id, a["text"], a["risk"], a["confidence"],
+                        a["source"], ts_to) for a in advice]
+        if advice_rows:
+            conn.executemany(
                 """INSERT INTO advice(device_id, text, risk, confidence, source, created_at)
                    VALUES(?,?,?,?,?,?)""",
-                (device_id, a["text"], a["risk"], a["confidence"], a["source"], ts_to),
+                advice_rows,
             )
         return True
 
@@ -582,7 +895,8 @@ def aggregates_span(device_ids: list[str], ts_from: int, ts_to: int) -> list[dic
     with connect() as conn:
         rows = conn.execute(
             f"""SELECT device_id, metric, ts_from, mean, z, k, n_subjects
-                FROM aggregates WHERE device_id IN ({marks}) AND ts_from>=? AND ts_from<=?
+                FROM aggregates INDEXED BY ix_agg_dev_ts
+                WHERE device_id IN ({marks}) AND ts_from>=? AND ts_from<=?
                 ORDER BY device_id, metric, ts_from""",
             (*device_ids, ts_from, ts_to),
         ).fetchall()
@@ -615,14 +929,20 @@ def series(device_id: str, metric: str, ts_from: int, ts_to: int,
 
 
 def latest_aggregates(device_id: str | None = None) -> list[dict[str, Any]]:
-    sql = """SELECT a.* FROM aggregates a
-             JOIN (SELECT device_id, metric, MAX(ts_from) AS m FROM aggregates GROUP BY device_id, metric) t
-               ON a.device_id=t.device_id AND a.metric=t.metric AND a.ts_from=t.m"""
-    args: tuple = ()
     if device_id:
-        sql += " WHERE a.device_id=?"
-        args = (device_id,)
-    sql += " ORDER BY a.device_id, a.metric"
+        sql = """SELECT a.* FROM aggregates a
+                 JOIN (SELECT metric, MAX(ts_from) AS m FROM aggregates
+                       WHERE device_id=? GROUP BY metric) t
+                   ON a.metric=t.metric AND a.ts_from=t.m
+                 WHERE a.device_id=? ORDER BY a.device_id, a.metric"""
+        args: tuple = (device_id, device_id)
+    else:
+        sql = """SELECT a.* FROM aggregates a
+                 JOIN (SELECT device_id, metric, MAX(ts_from) AS m FROM aggregates
+                       GROUP BY device_id, metric) t
+                   ON a.device_id=t.device_id AND a.metric=t.metric AND a.ts_from=t.m
+                 ORDER BY a.device_id, a.metric"""
+        args = ()
     with connect() as conn:
         return [dict(r) for r in conn.execute(sql, args)]
 
@@ -706,7 +1026,8 @@ def anomalies(since_ms: int, limit: int = 40) -> list[dict[str, Any]]:
     history_since = since_ms - 24 * 3_600_000
     with connect() as conn:
         rows = [dict(r) for r in conn.execute(
-            """SELECT device_id, metric, ts_from, z, mean FROM aggregates
+            """SELECT device_id, metric, ts_from, z, mean
+               FROM aggregates INDEXED BY ix_agg_hot
                WHERE ts_from>=? ORDER BY device_id, metric, ts_from""",
             (history_since,)).fetchall()]
 
@@ -779,42 +1100,102 @@ def _alert_states() -> dict[tuple[str, str, int], dict[str, Any]]:
 
 
 _FEED_CACHE: dict[str, Any] = {"key": None, "ts": 0, "rows": None}
+_FEED_LOCK = threading.RLock()
+_FEED_COND = threading.Condition(_FEED_LOCK)
+_FEED_INFLIGHT: tuple[Any, int] | None = None
+_FEED_GEN = 0
+
+
+def _invalidate_feed_cache() -> None:
+    global _FEED_GEN
+    with _FEED_COND:
+        _FEED_GEN += 1
+        _FEED_CACHE["key"] = None
+        _FEED_COND.notify_all()
+
+
+def _feed_cache_key(since_ms: int, stale_ms: int, gen: int) -> tuple[Any, ...]:
+    """轻量指纹：聚合、告警状态、设备在线状态任一变化都立即失效缓存。"""
+    with connect() as conn:
+        agg_fp = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(ts_from), 0) FROM aggregates WHERE ts_from>=?",
+            (since_ms,)).fetchone()
+        state_fp = conn.execute(
+            "SELECT COUNT(*),"
+            " COALESCE(SUM(COALESCE(acked_at, 0)), 0),"
+            " COALESCE(SUM(COALESCE(muted_until, 0)), 0),"
+            " COALESCE(SUM(COALESCE(updated_at, 0)), 0)"
+            " FROM alert_state").fetchone()
+        device_fp = conn.execute(
+            "SELECT COUNT(*),"
+            " COALESCE(SUM(COALESCE(last_seen, 0)), 0),"
+            " COALESCE(SUM(COALESCE(paired_at, 0)), 0),"
+            " COALESCE(SUM(COALESCE(last_ingest_at, 0)), 0),"
+            " COALESCE(SUM(COALESCE(last_status_at, 0)), 0)"
+            " FROM devices").fetchone()
+    return (gen, stale_ms, since_ms // 60_000, tuple(agg_fp),
+            tuple(state_fp), tuple(device_fp))
 
 
 def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict[str, Any]]:
+    # 缓存读写在锁内，重算/查库在锁外；并发未命中由 _FEED_INFLIGHT 合并成一次。
+    global _FEED_INFLIGHT
+    if at is not None:
+        return _compute_alert_feed(since_ms, stale_ms, at)
+    while True:
+        with _FEED_COND:
+            gen = _FEED_GEN
+        cache_key = _feed_cache_key(since_ms, stale_ms, gen)
+        cached_rows = None
+        owner = False
+        with _FEED_COND:
+            now = now_ms()
+            if (_FEED_CACHE["key"] == cache_key
+                    and now - _FEED_CACHE["ts"] < 30_000):
+                cached_rows = _FEED_CACHE["rows"]
+            elif _FEED_INFLIGHT == (cache_key, gen):
+                _FEED_COND.wait(1.0)
+                continue
+            else:
+                _FEED_INFLIGHT = (cache_key, gen)
+                owner = True
+        if cached_rows is not None:
+            # 行里都是标量，复制 dict 就够；调用方会往行上补 label/unit 等字段
+            return [dict(r) for r in cached_rows]
+        if owner:
+            break
+
+    now = now_ms()
+    try:
+        runs = _compute_alert_feed(since_ms, stale_ms, now)
+    except BaseException:
+        with _FEED_COND:
+            if _FEED_INFLIGHT == (cache_key, gen):
+                _FEED_INFLIGHT = None
+            _FEED_COND.notify_all()
+        raise
+    with _FEED_COND:
+        if _FEED_GEN == gen:
+            _FEED_CACHE.update(key=cache_key, ts=now,
+                               rows=[dict(r) for r in runs])
+        if _FEED_INFLIGHT == (cache_key, gen):
+            _FEED_INFLIGHT = None
+        _FEED_COND.notify_all()
+    return runs
+
+
+def _compute_alert_feed(since_ms: int, stale_ms: int, at: int) -> list[dict[str, Any]]:
     """一条告警 = 一段连续越界的窗口，而不是每个窗口一条。
 
     注意：单窗口 |z|≥2。严重：段内有两个相隔不超过 2 个窗口的 |z|≥2.5。
     这里用端上报的基线 z；MAD 稳健 z 只用于异常页的时间轴（anomalies）。
     已恢复在读取时按后续窗口算，不落库。
     """
-    now = at if at is not None else now_ms()
-    # 全量 7 天 z 计算要几十秒（800+ 条），但告警只随批次变化。缓存 30 秒，
-    # 让前端「确认」后的刷新、页面轮询不会每次重算。
-    #
-    # key 的坑：下面 for 循环里的 `key` 是「当前 device/metric」，若共用同一个变量，
-    # 缓存写入时会被覆盖成最后一个 (device, metric)——空结果时又保持入口值，于是
-    # 同分钟内下一次请求会命中「旧结果/空结果」，确认后刷新也看不到新状态。
-    # 这里用独立的 cache_key，并拼上 aggregates 与 alert_state 的轻量指纹：
-    # 新批次落库、确认、静音都会立刻让缓存失效，不用等 30 秒。
-    cache_key: tuple[Any, ...] | None = None
-    if at is None:
-        with connect() as conn:
-            agg_fp = conn.execute(
-                "SELECT COUNT(*), COALESCE(MAX(ts_from), 0) FROM aggregates WHERE ts_from>=?",
-                (since_ms,)).fetchone()
-            state_fp = conn.execute(
-                "SELECT COUNT(*),"
-                " COALESCE(SUM(COALESCE(acked_at, 0)), 0),"
-                " COALESCE(SUM(COALESCE(muted_until, 0)), 0),"
-                " COALESCE(SUM(COALESCE(updated_at, 0)), 0)"
-                " FROM alert_state").fetchone()
-        cache_key = (stale_ms, since_ms // 60_000, tuple(agg_fp), tuple(state_fp))
-        if _FEED_CACHE["key"] == cache_key and now - _FEED_CACHE["ts"] < 30_000:
-            return copy.deepcopy(_FEED_CACHE["rows"])
+    now = at
     with connect() as conn:
         rows = conn.execute(
-            """SELECT device_id, metric, ts_from, mean, z, k FROM aggregates
+            """SELECT device_id, metric, ts_from, mean, z, k
+               FROM aggregates INDEXED BY ix_agg_hot
                WHERE ts_from>=? ORDER BY device_id, metric, ts_from""",
             (since_ms,)).fetchall()
 
@@ -890,8 +1271,6 @@ def alert_feed(since_ms: int, stale_ms: int, at: int | None = None) -> list[dict
     order = {"critical": 0, "notice": 1}
     rank = {"pending": 0, "acked": 1, "muted": 2, "resolved": 3}
     runs.sort(key=lambda a: (rank[a["state"]], order[a["severity"]], -a["ts_from"]))
-    if at is None:
-        _FEED_CACHE.update(key=cache_key, ts=now, rows=copy.deepcopy(runs))
     return runs
 
 
@@ -906,7 +1285,7 @@ def ack_alert(device_id: str, metric: str, ts_from: int, actor: str) -> None:
                  updated_at=excluded.updated_at""",
             (device_id, metric, ts_from, now, actor, now))
     audit_action(actor, "alert.ack", f"{device_id}/{metric}", {"ts_from": ts_from})
-    _FEED_CACHE["key"] = None
+    _invalidate_feed_cache()
 
 
 def mute_alert(device_id: str, metric: str, ts_from: int, until: int,
@@ -923,7 +1302,7 @@ def mute_alert(device_id: str, metric: str, ts_from: int, until: int,
             (device_id, metric, ts_from, until, reason, actor, now))
     audit_action(actor, "alert.mute", f"{device_id}/{metric}",
                  {"ts_from": ts_from, "until": until, "reason": reason})
-    _FEED_CACHE["key"] = None
+    _invalidate_feed_cache()
 
 
 def unmute_alert(device_id: str, metric: str, ts_from: int) -> None:
@@ -933,7 +1312,7 @@ def unmute_alert(device_id: str, metric: str, ts_from: int) -> None:
                WHERE device_id=? AND metric=? AND ts_from=?""",
             (now_ms(), device_id, metric, ts_from))
     audit_action("admin", "alert.unmute", f"{device_id}/{metric}", {"ts_from": ts_from})
-    _FEED_CACHE["key"] = None
+    _invalidate_feed_cache()
 
 
 # ---------------------------------------------------------------- 词频
@@ -989,11 +1368,23 @@ def enqueue_report(report_id: str, payload: dict[str, Any]) -> None:
         )
 
 
-def outbox(limit: int = 50) -> list[dict[str, Any]]:
+def outbox(limit: int = 50, include_payload: bool = True) -> list[dict[str, Any]]:
+    cols = "*" if include_payload else (
+        "report_id, created_at, sent_at, attempts, last_error, next_at")
     with connect() as conn:
-        rows = conn.execute("SELECT * FROM outbox ORDER BY created_at DESC LIMIT ?",
-                            (limit,)).fetchall()
+        rows = conn.execute(
+            f"SELECT {cols} FROM outbox ORDER BY created_at DESC LIMIT ?",
+            (limit,)).fetchall()
     return [dict(r) for r in rows]
+
+
+def latest_outbox_status() -> dict[str, Any] | None:
+    """/health 只要最近一条发件箱的 sent_at/last_error，不读大 payload。"""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT sent_at, last_error FROM outbox ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
 
 
 def mark_sent(report_id: str, error: str | None) -> None:

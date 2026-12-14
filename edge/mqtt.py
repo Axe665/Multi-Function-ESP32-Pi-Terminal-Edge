@@ -28,6 +28,14 @@ ADVICE = "orpi/v1/{dev}/advice"
 ADVICE_MAX = 16
 
 
+def _safe_bump(key: str, n: int = 1) -> None:
+    """MQTT 回调跑在 paho 线程上，记账失败不能把回调打崩。"""
+    try:
+        store.bump(key, n)
+    except Exception as e:  # noqa: BLE001
+        print(f"mqtt: counter {key} failed: {str(e)[:200]}", flush=True)
+
+
 def _batch_id_of(body: dict[str, Any]) -> str | None:
     """尽力还原批次号：载荷坏了也要让端能把回执对回本地这批。"""
     try:
@@ -91,20 +99,34 @@ class MqttIngest:
             client.subscribe([(TELEMETRY.replace("{dev}", "+"), 1),
                               (STATUS.replace("{dev}", "+"), 1),
                               (ADVICE.replace("{dev}", "+"), 1)])
-            store.bump("mqtt_connects")
+            _safe_bump("mqtt_connects")
 
     def _on_disconnect(self, client, userdata, rc):
         self.connected = False
         if rc != 0:
             self.last_error = f"disconnected rc={rc}"
 
-    def _on_message(self, client, userdata, msg):
-        # 单条报文先按大小卡：2 MB 以上不该出现在聚合通道里，解 JSON 前就丢掉
-        if len(msg.payload) > config.MAX_BODY_BYTES:
-            self.rejected += 1
-            store.bump("payload_too_large")
-            return
+    def _reject_ack(self, client, device_id: str, code: str,
+                    batch_id: str | None) -> None:
         try:
+            client.publish(ACK.format(dev=device_id),
+                           json.dumps({"batch_id": batch_id, "accepted": False,
+                                       "code": code}, ensure_ascii=False),
+                           qos=1)
+        except Exception as pub_err:  # noqa: BLE001 —— 回执发不出去也不能崩回调
+            print(f"mqtt: reject ack failed: {str(pub_err)[:200]}", flush=True)
+
+    def _on_message(self, client, userdata, msg):
+        # paho 线程上的回调边界：任何异常都不能逃出去
+        device_id: str | None = None
+        kind: str | None = None
+        body: Any = None
+        try:
+            # 单条报文先按大小卡：2 MB 以上不该出现在聚合通道里，解 JSON 前就丢掉
+            if len(msg.payload) > config.MAX_BODY_BYTES:
+                self.rejected += 1
+                _safe_bump("payload_too_large")
+                return
             parts = msg.topic.split("/")
             if len(parts) != 4 or parts[0] != "orpi" or parts[1] != "v1":
                 return
@@ -113,75 +135,108 @@ class MqttIngest:
             if store.device_revoked(device_id):
                 self.rejected += 1
                 return
-            body = json.loads(msg.payload.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            self.rejected += 1
-            return
+            try:
+                body = json.loads(msg.payload.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self.rejected += 1
+                if kind == "telemetry":
+                    self._reject_ack(client, device_id, "SCHEMA_INVALID", None)
+                return
+            if not isinstance(body, dict):
+                self.rejected += 1
+                if kind == "telemetry":
+                    self._reject_ack(client, device_id, "SCHEMA_INVALID", None)
+                return
 
-        if kind == "status":
-            self._status(device_id, body)
-            return
-        if kind == "advice":
-            self._advice(device_id, body)
-            return
-        if kind != "telemetry":
-            return
+            if kind == "status":
+                self._status(device_id, body)
+                return
+            if kind == "advice":
+                self._advice(device_id, body)
+                return
+            if kind != "telemetry":
+                return
 
-        if not ingest.storage_ok():
-            self.rejected += 1
-            return
+            if not ingest.storage_ok():
+                self.rejected += 1
+                return
 
-        try:
-            result = ingest.process(body, transport_device=device_id)
-        except ingest.IngestError as e:
-            self.rejected += 1
-            client.publish(ACK.format(dev=device_id),
-                           json.dumps({"batch_id": e.batch_id, "accepted": False,
-                                       "code": e.code}, ensure_ascii=False),
-                           qos=1)
-            return
-        except Exception as e:  # noqa: BLE001 —— 库锁、磁盘写失败都不能静默丢批
-            # 以前只捕 IngestError：其余异常被 paho 吞掉，但 PUBACK 照发，
-            # 端以为投递成功，这批数据就没了。现在计数 + 审计 + 回否定回执。
-            self.rejected += 1
-            store.bump("mqtt_error")
-            bid = _batch_id_of(body)
-            store.audit_action("system", "mqtt.error", device_id,
-                               {"batch_id": bid, "error": str(e)[:200]})
-            client.publish(ACK.format(dev=device_id),
-                           json.dumps({"batch_id": bid, "accepted": False,
-                                       "code": "INTERNAL_ERROR"}, ensure_ascii=False),
-                           qos=1)
-            return
+            try:
+                result = ingest.process(body, transport_device=device_id)
+            except ingest.IngestError as e:
+                self.rejected += 1
+                self._reject_ack(client, device_id, e.code, e.batch_id)
+                return
+            except Exception as e:  # noqa: BLE001 —— 库锁、磁盘写失败都不能静默丢批
+                # 以前只捕 IngestError：其余异常被 paho 吞掉，但 PUBACK 照发，
+                # 端以为投递成功，这批数据就没了。现在计数 + 审计 + 回否定回执。
+                self.rejected += 1
+                bid = _batch_id_of(body)
+                code = "DB_BUSY" if store.is_busy_error(e) else "INTERNAL_ERROR"
+                try:
+                    with store.transaction():
+                        store.bump("mqtt_error")
+                        store.audit_action("system", "mqtt.error", device_id,
+                                           {"batch_id": bid, "error": str(e)[:200]})
+                except Exception as db_err:  # noqa: BLE001 —— 记账也不能拦住否定回执
+                    print(f"mqtt: error bookkeeping failed: {str(db_err)[:200]}",
+                          flush=True)
+                self._reject_ack(client, device_id, code, bid)
+                return
 
-        self.received += 1
-        client.publish(ACK.format(dev=device_id),
-                       json.dumps(ingest.ack_payload(result)), qos=1)
+            self.received += 1
+            try:
+                client.publish(ACK.format(dev=device_id),
+                               json.dumps(ingest.ack_payload(result)), qos=1)
+            except Exception as pub_err:  # noqa: BLE001
+                print(f"mqtt: ack publish failed: {str(pub_err)[:200]}", flush=True)
+        except Exception as e:  # noqa: BLE001 —— 顶层兜底，paho 线程不能崩
+            self.rejected += 1
+            _safe_bump("mqtt_error")
+            print(f"mqtt: message handler failed: {str(e)[:200]}", flush=True)
+            if kind == "telemetry" and device_id:
+                code = "DB_BUSY" if store.is_busy_error(e) else "INTERNAL_ERROR"
+                bid = _batch_id_of(body) if isinstance(body, dict) else None
+                self._reject_ack(client, device_id, code, bid)
 
     def _advice(self, device_id: str, body: dict[str, Any]) -> None:
         """设备侧就地生成的建议（文档 §5.2 的 advice 主题），与 telemetry 里的建议同一张表。"""
         from . import privacy
 
-        items = body.get("advice") if isinstance(body.get("advice"), list) else [body]
-        # 契约 advice 上限 16 条：超了截断并计数，别让一条报文把表灌爆
-        if len(items) > ADVICE_MAX:
-            store.bump("advice_truncated", len(items) - ADVICE_MAX)
-            items = items[:ADVICE_MAX]
-        saved = 0
-        for a in items:
-            try:
-                item = models.Advice.model_validate(a)
-            except ValidationError:
-                self.rejected += 1
-                continue
-            clean, hits = privacy.scrub(item.text)
-            if hits:
-                store.bump("text_scrubbed", sum(hits.values()))
-            saved += store.add_advice(device_id, clean, item.risk,
-                                      item.confidence, item.source,
-                                      int(item.created_at or store.now_ms()))
-        if saved:
-            self.received += saved
+        try:
+            items = body.get("advice") if isinstance(body.get("advice"), list) else [body]
+            # 契约 advice 上限 16 条：超了截断并计数，别让一条报文把表灌爆
+            truncated = max(0, len(items) - ADVICE_MAX)
+            if truncated:
+                items = items[:ADVICE_MAX]
+            valid: list[tuple[Any, str]] = []
+            scrubbed = 0
+            for a in items:
+                try:
+                    item = models.Advice.model_validate(a)
+                except ValidationError:
+                    self.rejected += 1
+                    continue
+                clean, hits = privacy.scrub(item.text)
+                scrubbed += sum(hits.values())
+                valid.append((item, clean))
+            saved = 0
+            if truncated or scrubbed or valid:
+                with store.transaction():
+                    if truncated:
+                        store.bump("advice_truncated", truncated)
+                    if scrubbed:
+                        store.bump("text_scrubbed", scrubbed)
+                    for item, clean in valid:
+                        saved += store.add_advice(device_id, clean, item.risk,
+                                                  item.confidence, item.source,
+                                                  int(item.created_at or store.now_ms()))
+            if saved:
+                self.received += saved
+        except Exception as e:  # noqa: BLE001 —— 单条建议写失败不能崩 paho 线程
+            self.rejected += 1
+            _safe_bump("mqtt_error")
+            print(f"mqtt: advice handler failed: {str(e)[:200]}", flush=True)
 
     def _status(self, device_id: str, body: dict[str, Any]) -> None:
         """status 里带模块清单：可以是 [83, 80]，也可以是带 capabilities 的对象。"""
@@ -190,34 +245,40 @@ class MqttIngest:
         except ValidationError:
             self.rejected += 1
             return
-        store.ensure_device(device_id)
-        # status 是 retained 的：设备死了以后，边每次重连都会收到它最后一条，
-        # 拿服务器时间写 last_seen 就等于把死设备刷成在线。在线判定只认
-        # 数据上报（ingest.process 里按窗口时间写）
-        store.touch_status(device_id)
-        store.set_status(device_id, msg.fw or msg.version, msg.queue_depth, msg.agg)
-        if msg.link:
-            store.set_link(device_id, msg.link)
         modules = msg.modules
-        if not isinstance(modules, list):
-            return
-        ids: list[int] = []
-        for m in modules:
-            if isinstance(m, dict):
-                mid = int(m.get("module_id", 0))
-                ids.append(mid)
-                for metric in m.get("metrics") or []:
-                    catalog.upsert(device_id, str(metric["metric"]), mid,
-                                   str(m.get("package_id", "")),
-                                   str(metric.get("label", "")),
-                                   str(metric.get("unit", "")),
-                                   str(metric.get("table", "samples")),
-                                   int(metric.get("decimals", 1)))
-            elif isinstance(m, int):
-                ids.append(m)
-        with store.connect() as conn:
-            conn.execute("UPDATE devices SET modules_json=? WHERE device_id=?",
-                         (json.dumps(sorted(set(ids))), device_id))
+        # 心跳原来每行一个 commit、每个指标还有一次 catalog upsert；合并成一个事务
+        try:
+            with store.transaction() as conn:
+                store.ensure_device(device_id)
+                # status 是 retained 的：设备死了以后，边每次重连都会收到它最后一条，
+                # 拿服务器时间写 last_seen 就等于把死设备刷成在线。在线判定只认
+                # 数据上报（ingest.process 里按窗口时间写）
+                store.touch_status(device_id)
+                store.set_status(device_id, msg.fw or msg.version, msg.queue_depth, msg.agg)
+                if msg.link:
+                    store.set_link(device_id, msg.link)
+                if not isinstance(modules, list):
+                    return
+                ids: list[int] = []
+                for m in modules:
+                    if isinstance(m, dict):
+                        mid = int(m.get("module_id", 0))
+                        ids.append(mid)
+                        for metric in m.get("metrics") or []:
+                            catalog.upsert(device_id, str(metric["metric"]), mid,
+                                           str(m.get("package_id", "")),
+                                           str(metric.get("label", "")),
+                                           str(metric.get("unit", "")),
+                                           str(metric.get("table", "samples")),
+                                           int(metric.get("decimals", 1)), conn=conn)
+                    elif isinstance(m, int):
+                        ids.append(m)
+                conn.execute("UPDATE devices SET modules_json=? WHERE device_id=?",
+                             (json.dumps(sorted(set(ids))), device_id))
+        except Exception as e:  # noqa: BLE001 —— 心跳写失败不能崩 paho 线程
+            self.rejected += 1
+            _safe_bump("mqtt_error")
+            print(f"mqtt: status handler failed: {str(e)[:200]}", flush=True)
 
     # ---------------------------------------------------------------- 下行
 

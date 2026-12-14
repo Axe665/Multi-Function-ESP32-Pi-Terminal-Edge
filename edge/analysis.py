@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import threading
 from collections import defaultdict
 from typing import Any
 
@@ -176,6 +177,7 @@ def trend_range(device_id: str, metric: str, start_ms: int, end_ms: int) -> dict
 
 _FINDING_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _FINDING_TTL_MS = 60_000
+_FINDING_LOCK = threading.RLock()
 
 
 _FINDING_WINDOW_MS = 24 * 3_600_000
@@ -203,46 +205,48 @@ def findings_for(device_ids: list[str]) -> dict[str, dict[str, Any] | None]:
     逐台 finding 要「指标数 × 2 次 series + 指标数 × catalog.get」次连接，
     每次 SQLCipher 连接都重跑 KDF（~80 ms），overview 冷启动因此 7 s。这里
     合并成两次连接，其余在内存分桶，结果与逐台 finding() 完全一致。
+    持锁计算兼作 single-flight：并发未命中不会重复扫 7 天聚合。
     """
-    now = store.now_ms()
-    out: dict[str, dict[str, Any] | None] = {}
-    todo: list[str] = []
-    for did in device_ids:
-        hit = _FINDING_CACHE.get(did)
-        if hit and now - hit[0] < _FINDING_TTL_MS:
-            out[did] = hit[1]
-        else:
-            todo.append(did)
-    if not todo:
+    with _FINDING_LOCK:
+        now = store.now_ms()
+        out: dict[str, dict[str, Any] | None] = {}
+        todo: list[str] = []
+        for did in device_ids:
+            hit = _FINDING_CACHE.get(did)
+            if hit and now - hit[0] < _FINDING_TTL_MS:
+                out[did] = hit[1]
+            else:
+                todo.append(did)
+        if not todo:
+            return out
+        cats = catalog.for_devices(todo)
+        rows = store.aggregates_span(todo, now - _FINDING_HISTORY_MS, now)
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for r in rows:
+            grouped[(r["device_id"], r["metric"])].append(r)
+        since = now - _FINDING_WINDOW_MS
+        for did in todo:
+            best = None
+            for info in cats.get(did, []):
+                metric = info["metric"]
+                span_rows = grouped.get((did, metric), [])
+                pts = _resample([r for r in span_rows if r["ts_from"] >= since],
+                                3 * config.WINDOW_MS)
+                hist = _resample([r for r in span_rows if r["ts_from"] <= since], 3_600_000)
+                t = _trend_from_points(metric, pts, hist, info)
+                if not t["points"]:
+                    continue
+                pct = (t["delta"] / t["baseline"] * 100) if t["baseline"] else 0.0
+                z_max = max((abs(p["z"]) for p in t["points"]), default=0.0)
+                # 相对变化与统计显著性取大的那个：绝对值大小不该决定谁上榜
+                score = max(abs(pct), z_max * 5)
+                if best is None or score > best["score"]:
+                    best = {"score": score, "pct": pct, "z_max": z_max, **t}
+            # 都在基线附近就直说，不硬凑一条
+            result = _finding_sentence(best) if best and best["score"] >= 2 else None
+            _FINDING_CACHE[did] = (now, result)
+            out[did] = result
         return out
-    cats = catalog.for_devices(todo)
-    rows = store.aggregates_span(todo, now - _FINDING_HISTORY_MS, now)
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    for r in rows:
-        grouped[(r["device_id"], r["metric"])].append(r)
-    since = now - _FINDING_WINDOW_MS
-    for did in todo:
-        best = None
-        for info in cats.get(did, []):
-            metric = info["metric"]
-            span_rows = grouped.get((did, metric), [])
-            pts = _resample([r for r in span_rows if r["ts_from"] >= since],
-                            3 * config.WINDOW_MS)
-            hist = _resample([r for r in span_rows if r["ts_from"] <= since], 3_600_000)
-            t = _trend_from_points(metric, pts, hist, info)
-            if not t["points"]:
-                continue
-            pct = (t["delta"] / t["baseline"] * 100) if t["baseline"] else 0.0
-            z_max = max((abs(p["z"]) for p in t["points"]), default=0.0)
-            # 相对变化与统计显著性取大的那个：绝对值大小不该决定谁上榜
-            score = max(abs(pct), z_max * 5)
-            if best is None or score > best["score"]:
-                best = {"score": score, "pct": pct, "z_max": z_max, **t}
-        # 都在基线附近就直说，不硬凑一条
-        result = _finding_sentence(best) if best and best["score"] >= 2 else None
-        _FINDING_CACHE[did] = (now, result)
-        out[did] = result
-    return out
 
 
 def finding(device_id: str) -> dict[str, Any] | None:
@@ -353,21 +357,39 @@ def overview() -> dict[str, Any]:
         alerts_by_dev = {r[0]: r[1] for r in conn.execute(
             "SELECT device_id, COUNT(*) FROM advice WHERE created_at>=? AND risk='alert'"
             " GROUP BY device_id", (day_ago,))}
+        marks = conn.execute(
+            "SELECT DISTINCT device_id, ts_from FROM telemetry WHERE ts_from>=?",
+            (now - 24 * config.WINDOW_MS,)).fetchall()
+    got_by_dev: dict[str, set[int]] = defaultdict(set)
+    for r in marks:
+        got_by_dev[r["device_id"]].add(r["ts_from"])
+    # 一次取全部设备的最新聚合，别在设备循环里逐台 GROUP BY 全表（N+1）
+    latest_by_dev: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for a in store.latest_aggregates():
+        latest_by_dev[a["device_id"]].append(a)
     c = store.counters()
     settings = store.get_settings()
-    pending = [o for o in store.outbox(100) if not o["sent_at"]]
+    pending = [o for o in store.outbox(100, include_payload=False) if not o["sent_at"]]
 
     lanes = []
     for d in devs:
-        latest = store.latest_aggregates(d["device_id"])
-        with store.connect() as conn:
-            got = {r["ts_from"] for r in conn.execute(
-                "SELECT ts_from FROM telemetry WHERE device_id=? AND ts_from>=?",
-                (d["device_id"], now - 24 * config.WINDOW_MS))}
+        latest = latest_by_dev.get(d["device_id"], [])
+        got = got_by_dev.get(d["device_id"], set())
         ticks = []
         for i in range(23, -1, -1):
             t = (now // config.WINDOW_MS - i) * config.WINDOW_MS
             ticks.append(1 if t in got else 0)
+        metric_rows = []
+        for a in latest:
+            info = catalog.get(d["device_id"], a["metric"]) or {}
+            metric_rows.append({
+                "metric": a["metric"],
+                "label": info.get("label") or a["metric"],
+                "mean": a["mean"],
+                "unit": info.get("unit") or "",
+                "decimals": int(info["decimals"]) if info.get("decimals") is not None else 1,
+                "z": a["z"], "k": a["k"], "module_id": a["module_id"],
+            })
         lanes.append({
             "device_id": d["device_id"], "name": d["name"], "scene": d["scene"],
             "online": d["online"], "last_seen": d["last_seen"],
@@ -375,12 +397,7 @@ def overview() -> dict[str, Any]:
             "modules": d["modules"],
             "ticks": ticks, "fill": round(sum(ticks) / len(ticks) * 100),
             "k": min([a["k"] for a in latest] or [0]),
-            "metrics": [{
-                "metric": a["metric"], "label": catalog.label(d["device_id"], a["metric"]),
-                "mean": a["mean"], "unit": catalog.unit(d["device_id"], a["metric"]),
-                "decimals": catalog.decimals(d["device_id"], a["metric"]),
-                "z": a["z"], "k": a["k"], "module_id": a["module_id"],
-            } for a in latest],
+            "metrics": metric_rows,
         })
 
     feed = store.alert_feed(now - 7 * 86_400_000, stale_ms=3 * config.WINDOW_MS)

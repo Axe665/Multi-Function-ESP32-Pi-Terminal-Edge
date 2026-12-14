@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -137,6 +138,44 @@ class PairingTest(unittest.TestCase):
         self.assertIn("吊销", str(ctx.exception))
         crl = security.crl_pem()
         self.assertIn(b"BEGIN X509 CRL", crl)
+
+
+class CaConcurrencyTest(unittest.TestCase):
+    def test_concurrent_first_create_returns_same_ca(self):
+        old = (security.CA_DIR, security.CA_KEY, security.CA_CRT, security._CA_FP_CACHE)
+        tmp = Path(tempfile.mkdtemp(prefix="edge-ca-race-"))
+        security.CA_DIR = tmp / "ca"
+        security.CA_KEY = security.CA_DIR / "edge-ca.key"
+        security.CA_CRT = security.CA_DIR / "edge-ca.crt"
+        security._CA_FP_CACHE = None
+        try:
+            results: list[bytes] = []
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(6)
+            lock = threading.Lock()
+
+            def worker():
+                try:
+                    barrier.wait(timeout=5)
+                    crt, _ = security.ensure_ca()
+                    with lock:
+                        results.append(crt.public_bytes(serialization.Encoding.PEM))
+                except BaseException as e:  # noqa: BLE001
+                    errors.append(e)
+
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 6)
+            self.assertEqual(len(set(results)), 1)
+            self.assertTrue(security.CA_KEY.exists())
+            self.assertTrue(security.CA_CRT.exists())
+        finally:
+            security.CA_DIR, security.CA_KEY, security.CA_CRT, fp = old
+            security._CA_FP_CACHE = fp
 
 
 class CertShapeTest(unittest.TestCase):
