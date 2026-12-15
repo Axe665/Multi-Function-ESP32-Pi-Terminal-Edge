@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import threading
 import time
 
 from fastapi import APIRouter, FastAPI, Request
@@ -41,6 +42,24 @@ PAIR_PATHS = ("/api/v1/pair", "/api/v1/health")
 # 写入口限速：按客户端 IP 每分钟计数（文档 §8.4）。进程内即可，
 # 边是单机单副本，不做分布式桶。
 _hits: dict[tuple[str, str], list[float]] = {}
+_hits_lock = threading.Lock()
+_hits_last_prune = 0.0
+_HITS_MAX_KEYS = 2048
+
+
+def _prune_hits(now: float) -> None:
+    global _hits_last_prune
+    cutoff = now - 60
+    for key in list(_hits):
+        seen = [t for t in _hits[key] if t >= cutoff]
+        if seen:
+            _hits[key] = seen
+        else:
+            _hits.pop(key, None)
+    _hits_last_prune = now
+    if len(_hits) > _HITS_MAX_KEYS:
+        for key in sorted(_hits, key=lambda k: max(_hits[k]))[:-_HITS_MAX_KEYS]:
+            _hits.pop(key, None)
 
 
 def _rate_limited(path: str, ip: str, limit: int | None = None) -> bool:
@@ -49,12 +68,15 @@ def _rate_limited(path: str, ip: str, limit: int | None = None) -> bool:
         return False
     now = time.time()
     key = (path, ip)
-    seen = [t for t in _hits.get(key, []) if now - t < 60]
-    if len(seen) >= limit:
-        return True
-    seen.append(now)
-    _hits[key] = seen
-    return False
+    with _hits_lock:
+        if now - _hits_last_prune >= 60 or len(_hits) > _HITS_MAX_KEYS:
+            _prune_hits(now)
+        seen = [t for t in _hits.get(key, []) if now - t < 60]
+        if len(seen) >= limit:
+            return True
+        seen.append(now)
+        _hits[key] = seen
+        return False
 
 
 async def _ticker() -> None:
@@ -94,17 +116,33 @@ def _lifespan_ingest():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        await asyncio.to_thread(store.close_pool)
+    return lifespan
+
+
+def _lifespan_plain():
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        await asyncio.to_thread(store.close_pool)
     return lifespan
 
 
 def create_app(role: str = "all") -> FastAPI:
     store.init_db()
+    # 生产角色启动时预建几条连接，冷启动并发请求不用一起排队跑 SQLCipher KDF
+    if role in ("api", "ingest", "all"):
+        try:
+            store.warm_pool(min(4, config.DB_POOL_SIZE))
+        except Exception as e:  # noqa: BLE001 —— 预热失败不能阻止服务启动
+            print(f"db: warm pool failed: {str(e)[:200]}", flush=True)
     if os.environ.get("EDGE_AUTOSEED") == "1" and not store.devices():
         sim.generate(7)
     api.ROLE = role   # health 自报角色，免得 api 角色上 mqtt.connected=false 被误读
     app = FastAPI(title=f"Modular Terminal Edge ({role})", version="1.0.0",
                   description=DESCRIPTION, docs_url="/api/docs", redoc_url=None,
-                  lifespan=_lifespan_ingest() if role in ("ingest", "all") else None)
+                  lifespan=_lifespan_ingest() if role in ("ingest", "all")
+                  else _lifespan_plain())
 
     @app.middleware("http")
     async def ingest_guard(request: Request, call_next):

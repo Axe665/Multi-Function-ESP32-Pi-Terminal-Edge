@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import secrets
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ DEVICE_DAYS = 365
 PAIR_TTL_MS = 10 * 60 * 1000
 PAIR_MAX_ATTEMPTS = 5
 PAIR_LOCK_MS = 10 * 60 * 1000
+_CA_LOCK = threading.RLock()
 
 
 def _now() -> dt.datetime:
@@ -32,48 +34,74 @@ def _now() -> dt.datetime:
 
 
 def ensure_ca() -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
-    CA_DIR.mkdir(parents=True, exist_ok=True)
-    if CA_KEY.exists() and CA_CRT.exists():
-        key = serialization.load_pem_private_key(CA_KEY.read_bytes(), password=None)
-        crt = x509.load_pem_x509_certificate(CA_CRT.read_bytes())
-        return crt, key  # type: ignore[return-value]
+    # 首次生成 CA 并发调用会各写一份文件，加锁串行化创建/读取
+    with _CA_LOCK:
+        CA_DIR.mkdir(parents=True, exist_ok=True)
+        if CA_KEY.exists() and CA_CRT.exists():
+            key = serialization.load_pem_private_key(CA_KEY.read_bytes(), password=None)
+            crt = x509.load_pem_x509_certificate(CA_CRT.read_bytes())
+            return crt, key  # type: ignore[return-value]
 
-    key = ec.generate_private_key(ec.SECP256R1())
-    subject = x509.Name([
-        x509.NameAttribute(NameOID.COMMON_NAME, f"{config.EDGE_ID} edge-ca"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Modular Terminal"),
-        x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "mt-edge"),
-    ])
-    crt = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(subject)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(_now() - dt.timedelta(minutes=5))
-        .not_valid_after(_now() + dt.timedelta(days=3650))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-        .add_extension(
-            x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
-                          content_commitment=False, key_encipherment=False,
-                          data_encipherment=False, key_agreement=False,
-                          encipher_only=False, decipher_only=False),
-            critical=True,
+        key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name([
+            x509.NameAttribute(NameOID.COMMON_NAME, f"{config.EDGE_ID} edge-ca"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Modular Terminal"),
+            x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "mt-edge"),
+        ])
+        crt = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(_now() - dt.timedelta(minutes=5))
+            .not_valid_after(_now() + dt.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
+                              content_commitment=False, key_encipherment=False,
+                              data_encipherment=False, key_agreement=False,
+                              encipher_only=False, decipher_only=False),
+                critical=True,
+            )
+            .sign(key, hashes.SHA256())
         )
-        .sign(key, hashes.SHA256())
-    )
-    CA_KEY.write_bytes(key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption()))
-    CA_KEY.chmod(0o600)
-    CA_CRT.write_bytes(crt.public_bytes(serialization.Encoding.PEM))
-    return crt, key
+        CA_KEY.write_bytes(key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()))
+        CA_KEY.chmod(0o600)
+        CA_CRT.write_bytes(crt.public_bytes(serialization.Encoding.PEM))
+        return crt, key
+
+
+_CA_FP_CACHE: tuple[Any, str] | None = None
+_CA_FP_LOCK = threading.RLock()
+
+
+def _ca_fp_key() -> tuple[Any, ...] | None:
+    try:
+        crt = CA_CRT.stat()
+        key = CA_KEY.stat()
+    except OSError:
+        return None
+    return (str(CA_CRT), crt.st_mtime_ns, crt.st_size,
+            str(CA_KEY), key.st_mtime_ns, key.st_size)
 
 
 def ca_fingerprint() -> str:
-    crt, _ = ensure_ca()
-    return "sha256:" + hashlib.sha256(
-        crt.public_bytes(serialization.Encoding.DER)).hexdigest()[:32]
+    """/health 每次刷新都会调；解析 CA 私钥很贵，按文件指纹缓存。"""
+    global _CA_FP_CACHE
+    with _CA_FP_LOCK:
+        key = _ca_fp_key()
+        if key is not None and _CA_FP_CACHE and _CA_FP_CACHE[0] == key:
+            return _CA_FP_CACHE[1]
+        crt, _ = ensure_ca()
+        fp = "sha256:" + hashlib.sha256(
+            crt.public_bytes(serialization.Encoding.DER)).hexdigest()[:32]
+        key = _ca_fp_key()
+        if key is not None:
+            _CA_FP_CACHE = (key, fp)
+        return fp
 
 
 def _load_csr(pem: str) -> x509.CertificateSigningRequest:
