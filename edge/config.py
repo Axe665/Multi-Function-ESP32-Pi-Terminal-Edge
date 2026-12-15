@@ -125,6 +125,8 @@ DB_KEY = _env("EDGE_DB_KEY")
 DB_KEY_SOURCE = "env" if DB_KEY else ""
 AUTO_ENCRYPT = _env("EDGE_AUTO_ENCRYPT", "1") != "0"
 DB_PLAINTEXT_EXISTING = False
+# 每进程 SQLCipher 连接池上限：并发请求不再每个线程新建连接（KDF ~80ms）
+DB_POOL_SIZE = max(1, min(32, int(_env("EDGE_DB_POOL_SIZE", "8"))))
 WINDOW_MS = int(_env("EDGE_WINDOW_MS", str(5 * 60 * 1000)))
 # L2 聚合保留 180 天，L3 文本保留 365 天（文档 §8.1）
 KEEP_DAYS = int(_env("EDGE_KEEP_DAYS", "180"))

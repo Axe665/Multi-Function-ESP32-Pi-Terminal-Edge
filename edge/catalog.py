@@ -6,13 +6,15 @@
 """
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from . import store
 
-# (device_id, metric) -> (取值时刻, 行)
-_CACHE: dict[tuple[str, str], tuple[int, dict[str, Any] | None]] = {}
+# (device_id, metric) -> (取值时刻, write_epoch, 行)
+_CACHE: dict[tuple[str, str], tuple[int, int, dict[str, Any] | None]] = {}
 _CACHE_MS = 5_000
+_CACHE_LOCK = threading.RLock()
 
 
 def upsert(device_id: str, metric: str, module_id: int, package_id: str = "",
@@ -30,6 +32,7 @@ def upsert(device_id: str, metric: str, module_id: int, package_id: str = "",
 
 
 def _write(conn, device_id, metric, module_id, package_id, label, unit, table, decimals) -> None:
+    now = store.now_ms()
     conn.execute(
             """INSERT INTO catalog(device_id, metric, module_id, package_id, label, unit,
                                    table_name, decimals, first_seen, last_seen)
@@ -43,8 +46,9 @@ def _write(conn, device_id, metric, module_id, package_id, label, unit, table, d
                  decimals=excluded.decimals,
                  last_seen=excluded.last_seen""",
         (device_id, metric, module_id, package_id, label, unit, table,
-         decimals, store.now_ms(), store.now_ms()))
-    _CACHE.pop((device_id, metric), None)
+         decimals, now, now))
+    with _CACHE_LOCK:
+        _CACHE.pop((device_id, metric), None)
 
 
 def for_device(device_id: str) -> list[dict[str, Any]]:
@@ -74,16 +78,23 @@ def get(device_id: str, metric: str) -> dict[str, Any] | None:
     # 每次连接 SQLCipher 都要跑一遍 KDF（约 80 ms），而 label/unit/decimals 是
     # 列表页的热点：一个 overview 就能触发几十次。目录只在 upsert 时变，短缓存够用。
     key = (device_id, metric)
-    hit = _CACHE.get(key)
+    epoch = store.write_epoch()
     now = store.now_ms()
-    if hit and now - hit[0] < _CACHE_MS:
-        return hit[1]
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit and hit[1] == epoch and now - hit[0] < _CACHE_MS:
+            return hit[2]
+    # 查库绝不能放在 _CACHE_LOCK 里：等连接池会与持有合并连接的
+    # ingest/MQTT 事务互等。另一个线程在事务提交前读到旧行也没关系，
+    # 缓存条目绑定 write_epoch，提交后 epoch 变化会立刻让它失效。
     with store.connect() as conn:
         r = conn.execute(
             "SELECT * FROM catalog WHERE device_id=? AND metric=?",
             key).fetchone()
     row = dict(r) if r else None
-    _CACHE[key] = (now, row)
+    if store.write_epoch() == epoch:
+        with _CACHE_LOCK:
+            _CACHE[key] = (now, epoch, row)
     return row
 
 
@@ -118,3 +129,6 @@ def all_labels() -> list[dict[str, Any]]:
 def forget(device_id: str) -> None:
     with store.connect() as conn:
         conn.execute("DELETE FROM catalog WHERE device_id=?", (device_id,))
+    with _CACHE_LOCK:
+        for k in [k for k in _CACHE if k[0] == device_id]:
+            _CACHE.pop(k, None)

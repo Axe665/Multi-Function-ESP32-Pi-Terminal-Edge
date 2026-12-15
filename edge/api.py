@@ -5,6 +5,7 @@ import json
 
 import re
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -46,12 +47,20 @@ def admin_guard(request: Request, authorization: str | None = Header(default=Non
     EDGE_ADMIN_TOKEN 若先落到「需要管理员令牌」分支，会把整页管理请求 401，
     连登录后也一样 —— 令牌现在只是 API 客户端的旁路，不再决定网页能不能进。
     """
-    if auth.check_session(request.cookies.get(auth.COOKIE)):
-        return
+    cookie = request.cookies.get(auth.COOKIE)
+    creds: Any = None
+    have_creds = False
+    if cookie:
+        # 一次请求只读一次 auth_config：验签和判断「是否需要登录」共用这份凭据
+        creds = auth._creds()
+        have_creds = True
+        if auth.check_session(cookie, creds=creds):
+            return
     if config.ADMIN_TOKEN and authorization and secrets.compare_digest(
             authorization, f"Bearer {config.ADMIN_TOKEN}"):
         return
-    if auth.required():
+    need_login = auth.required(creds) if have_creds else auth.required()
+    if need_login:
         raise HTTPException(401, "需要登录")
     if config.ADMIN_TOKEN:
         raise HTTPException(401, "需要管理员令牌")
@@ -177,6 +186,12 @@ def ingest_telemetry(body: dict[str, Any],
         if e.fields:
             detail["fields" if e.code == "RAW_PAYLOAD_REJECTED" else "errors"] = e.fields
         raise HTTPException(507 if e.code == "DISK_LOW" else 422, detail)
+    except Exception as e:  # noqa: BLE001 —— 库锁/连接池超时给可重试结构化响应
+        if store.is_busy_error(e):
+            raise HTTPException(
+                503, {"code": "DB_BUSY", "message": "数据库繁忙，请稍后重试"},
+                headers={"Retry-After": "1"}) from None
+        raise
 
 
 @router.get("/discovery", dependencies=admin)
@@ -325,18 +340,21 @@ def pair_codes() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- 查询
 
 _OVERVIEW_CACHE: dict[str, Any] = {"ts": 0, "data": None}
+_OVERVIEW_LOCK = threading.RLock()
 
 
 @router.get("/overview", dependencies=admin)
 def overview() -> dict[str, Any]:
     # overview 里 findings 是 4 台设备 × 每指标 7 天 trend（几十次 SQLCipher 查询）。
     # 页面 20 秒轮询一次，短缓存 15 秒，切换页面不再每次等 10 秒。
-    now = time.time() * 1000
-    if _OVERVIEW_CACHE["data"] is not None and now - _OVERVIEW_CACHE["ts"] < 15_000:
-        return _OVERVIEW_CACHE["data"]
-    data = analysis.overview()
-    _OVERVIEW_CACHE.update(ts=now, data=data)
-    return data
+    # 持锁计算兼作 single-flight：并发未命中只算一次，其余等缓存。
+    with _OVERVIEW_LOCK:
+        now = time.time() * 1000
+        if _OVERVIEW_CACHE["data"] is not None and now - _OVERVIEW_CACHE["ts"] < 15_000:
+            return _OVERVIEW_CACHE["data"]
+        data = analysis.overview()
+        _OVERVIEW_CACHE.update(ts=now, data=data)
+        return data
 
 
 @router.get("/metrics", dependencies=admin)
@@ -346,29 +364,40 @@ def metric_catalog() -> list[dict[str, Any]]:
 
 
 _DEVICES_CACHE: dict[str, Any] = {"ts": 0, "data": None}
+_DEVICES_LOCK = threading.RLock()
 
 
 @router.get("/devices", dependencies=admin)
 def devices() -> list[dict[str, Any]]:
-    # 每台设备一次 latest_aggregates（N+1），列表页轮询频繁；缓存 10 秒。
-    now = time.time() * 1000
-    if _DEVICES_CACHE["data"] is not None and now - _DEVICES_CACHE["ts"] < 10_000:
-        return _DEVICES_CACHE["data"]
-    out = []
-    for d in store.devices():
-        latest = store.latest_aggregates(d["device_id"]) if _group_on() else []
-        out.append({**d,
-                    "module_list": _module_list(d["device_id"], d["modules"]),
-                    "metrics": [{
-                        "metric": a["metric"],
-                        "label": catalog.label(d["device_id"], a["metric"]),
-                        "unit": catalog.unit(d["device_id"], a["metric"]),
-                        "decimals": catalog.decimals(d["device_id"], a["metric"]),
-                        "module_id": a["module_id"], "mean": a["mean"], "z": a["z"],
-                        "k": a["k"], "ts": a["ts_from"],
-                    } for a in latest]})
-    _DEVICES_CACHE.update(ts=now, data=out)
-    return out
+    # 列表页轮询频繁；缓存 10 秒，持锁计算避免并发未命中重复查库。
+    with _DEVICES_LOCK:
+        now = time.time() * 1000
+        if _DEVICES_CACHE["data"] is not None and now - _DEVICES_CACHE["ts"] < 10_000:
+            return _DEVICES_CACHE["data"]
+        group_on = _group_on()
+        latest_by_dev: dict[str, list[dict[str, Any]]] = {}
+        if group_on:
+            for a in store.latest_aggregates():
+                latest_by_dev.setdefault(a["device_id"], []).append(a)
+        out = []
+        for d in store.devices():
+            latest = latest_by_dev.get(d["device_id"], []) if group_on else []
+            metric_rows = []
+            for a in latest:
+                info = catalog.get(d["device_id"], a["metric"]) or {}
+                metric_rows.append({
+                    "metric": a["metric"],
+                    "label": info.get("label") or a["metric"],
+                    "unit": info.get("unit") or "",
+                    "decimals": int(info["decimals"]) if info.get("decimals") is not None else 1,
+                    "module_id": a["module_id"], "mean": a["mean"], "z": a["z"],
+                    "k": a["k"], "ts": a["ts_from"],
+                })
+            out.append({**d,
+                        "module_list": _module_list(d["device_id"], d["modules"]),
+                        "metrics": metric_rows})
+        _DEVICES_CACHE.update(ts=now, data=out)
+        return out
 
 
 @router.get("/devices/{device_id}", dependencies=admin)
@@ -554,7 +583,7 @@ def command(device_id: str, body: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/outbox", dependencies=admin)
 def outbox() -> list[dict[str, Any]]:
-    return [{k: v for k, v in o.items() if k != "payload"} for o in store.outbox(50)]
+    return store.outbox(50, include_payload=False)
 
 
 @router.get("/report/preview", dependencies=admin)
@@ -660,34 +689,24 @@ def ai_generate(body: dict[str, Any]) -> Any:
         return JSONResponse({"status": 200, "body": r.text[:2000]})
 
 
-@router.get("/health")
-def health() -> dict[str, Any]:
-    try:
-        with store.connect() as conn:
-            conn.execute("SELECT 1").fetchone()
-        db_ok = True
-    except Exception:  # noqa: BLE001 —— 自检要吞掉任何异常并如实报告
-        db_ok = False
-    c = store.counters()
-    last = (store.outbox(1) or [None])[0]
+def _health_fail(reason: Exception) -> dict[str, Any]:
+    """健康检查自身出错时也返回完整字段，不能 500 让监控看不到原因。"""
     return {
-        "ok": db_ok,
+        "ok": False,
         "edge_id": config.EDGE_ID,
         "demo": config.DEMO,
         "build": config.BUILD,
-        "db": "ok" if db_ok else "fail",
+        "db": "fail",
+        "error": str(reason)[:200],
         "ingest_token": "set" if config.INGEST_TOKEN else "open",
         "admin_token": "set" if config.ADMIN_TOKEN else "open",
-        "auth_required": auth.required(),
+        "auth_required": False,
         "cloud_url": config.CLOUD_URL or None,
         "cloud": {"configured": bool(config.CLOUD_URL),
-                  "last_sent_at": (last or {}).get("sent_at"),
-                  "last_error": (last or {}).get("last_error")},
-        "batches": c.get("batches", 0),
-        "raw_rejected": c.get("raw_rejected", 0),
-        "suppressed_buckets": c.get("suppressed_buckets", 0),
-        # 只有 ingest 角色跑 MQTT 与 mDNS。api 角色上直接写「这角色不管」，
-        # 否则运营看到 connected=false 会以为链路断了
+                  "last_sent_at": None, "last_error": None},
+        "batches": 0,
+        "raw_rejected": 0,
+        "suppressed_buckets": 0,
         "role": ROLE,
         "mqtt": mqtt.mqtt_ingest.status() if ROLE in ("ingest", "all")
                 else {"enabled": False, "note": "这个角色不订阅 MQTT，看 ingest 的 /health"},
@@ -698,11 +717,59 @@ def health() -> dict[str, Any]:
         "db_cipher": "sqlcipher" if config.DB_KEY else "plain",
         "db_key": config.DB_KEY_SOURCE or None,
         "db_plaintext_existing": config.DB_PLAINTEXT_EXISTING,
-        "disk_free_mb": ingest.disk_free_mb(),
-        "ca_fp": security.ca_fingerprint(),
-        "certs_expiring": len(security.expiring()),
-        "text_scrubbed": c.get("text_scrubbed", 0),
+        "disk_free_mb": -1,
+        "ca_fp": None,
+        "certs_expiring": 0,
+        "text_scrubbed": 0,
     }
+
+
+@router.get("/health")
+def health() -> dict[str, Any]:
+    try:
+        with store.connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+        c = store.counters()
+        last = store.latest_outbox_status()
+        ca_fp = security.ca_fingerprint()
+        certs_expiring = len(security.expiring())
+        auth_required = auth.required()
+        disk_free = ingest.disk_free_mb()
+        return {
+            "ok": True,
+            "edge_id": config.EDGE_ID,
+            "demo": config.DEMO,
+            "build": config.BUILD,
+            "db": "ok",
+            "ingest_token": "set" if config.INGEST_TOKEN else "open",
+            "admin_token": "set" if config.ADMIN_TOKEN else "open",
+            "auth_required": auth_required,
+            "cloud_url": config.CLOUD_URL or None,
+            "cloud": {"configured": bool(config.CLOUD_URL),
+                      "last_sent_at": (last or {}).get("sent_at"),
+                      "last_error": (last or {}).get("last_error")},
+            "batches": c.get("batches", 0),
+            "raw_rejected": c.get("raw_rejected", 0),
+            "suppressed_buckets": c.get("suppressed_buckets", 0),
+            # 只有 ingest 角色跑 MQTT 与 mDNS。api 角色上直接写「这角色不管」，
+            # 否则运营看到 connected=false 会以为链路断了
+            "role": ROLE,
+            "mqtt": mqtt.mqtt_ingest.status() if ROLE in ("ingest", "all")
+                    else {"enabled": False, "note": "这个角色不订阅 MQTT，看 ingest 的 /health"},
+            "mdns": mdns.mdns.status() if ROLE in ("ingest", "all")
+                    else {"enabled": False, "note": "这个角色不广播 mDNS"},
+            "scheduler": {"ticks": scheduler.scheduler.ticks,
+                          "last": scheduler.scheduler.last},
+            "db_cipher": "sqlcipher" if config.DB_KEY else "plain",
+            "db_key": config.DB_KEY_SOURCE or None,
+            "db_plaintext_existing": config.DB_PLAINTEXT_EXISTING,
+            "disk_free_mb": disk_free,
+            "ca_fp": ca_fp,
+            "certs_expiring": certs_expiring,
+            "text_scrubbed": c.get("text_scrubbed", 0),
+        }
+    except Exception as e:  # noqa: BLE001 —— 自检失败要返回失败形状而不是 500
+        return _health_fail(e)
 
 
 # ---------------------------------------------------------------- 设置与隐私

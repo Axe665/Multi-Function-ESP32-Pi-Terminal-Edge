@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import struct
+import threading
 import time
 from typing import Any
 
@@ -31,6 +32,7 @@ FAIL_MAX = 5
 FAIL_WINDOW = 600
 GLOBAL_FAIL_MAX = 50
 _fails: dict[str, list[float]] = {}
+_fails_lock = threading.RLock()
 
 
 def _prune_fails(now: float) -> None:
@@ -38,6 +40,12 @@ def _prune_fails(now: float) -> None:
     for ip in list(_fails):
         _fails[ip] = [t for t in _fails[ip] if t >= cutoff]
         if not _fails[ip]:
+            del _fails[ip]
+    # 兜底上限：伪造来源 IP 刷失败记录也不能把内存撑爆
+    if len(_fails) > 2048:
+        newest = sorted(_fails, key=lambda ip: max(_fails[ip]), reverse=True)[:2048]
+        keep = set(newest)
+        for ip in [ip for ip in _fails if ip not in keep]:
             del _fails[ip]
 
 
@@ -50,16 +58,18 @@ def _wait(times: list[float], limit: int, at: float) -> int:
 def locked_for(ip: str = "", now: float | None = None) -> int:
     """还要锁多少秒；0 表示没锁。"""
     at = time.time() if now is None else now
-    _prune_fails(at)
-    wait = _wait(_fails.get(ip or "-", []), FAIL_MAX, at)
-    if wait:
-        return wait
-    total = [t for times in _fails.values() for t in times]
-    return _wait(sorted(total), GLOBAL_FAIL_MAX, at)
+    with _fails_lock:
+        _prune_fails(at)
+        wait = _wait(_fails.get(ip or "-", []), FAIL_MAX, at)
+        if wait:
+            return wait
+        total = [t for times in _fails.values() for t in times]
+        return _wait(sorted(total), GLOBAL_FAIL_MAX, at)
 
 
 def reset_lockout() -> None:
-    _fails.clear()
+    with _fails_lock:
+        _fails.clear()
 
 
 # ---------------------------------------------------------------- TOTP
@@ -95,22 +105,58 @@ def _db_row() -> dict[str, Any] | None:
     return store.get_auth_config()
 
 
+_CREDS_TTL_S = 2.0
+_creds_lock = threading.RLock()
+_creds_cache: dict[str, Any] = {"sig": None, "at": 0.0, "creds": None}
+
+
+def invalidate_cache() -> None:
+    with _creds_lock:
+        _creds_cache["sig"] = None
+
+
 def _creds() -> dict[str, Any] | None:
-    """当前生效的凭据；None = 不需要登录。"""
+    """当前生效的凭据；None = 不需要登录。
+
+    凭据每条受保护请求都要读；短缓存按本进程写版本号 + env 值作签名，
+    任何一次写库（含设置页保存、测试直接删行）或 env 改动都会立即失效。
+    查库在锁外做：等连接池时不能占着 _creds_lock 阻塞其他请求。
+    """
+    env_pw = config.ADMIN_PASSWORD
+    env_totp = config.ADMIN_TOTP
+    sig = (store.write_epoch(), env_pw, env_totp)
+    now = time.time()
+    with _creds_lock:
+        if (_creds_cache["sig"] == sig
+                and now - _creds_cache["at"] < _CREDS_TTL_S):
+            creds = _creds_cache["creds"]
+            return dict(creds) if creds is not None else None
     row = _db_row()
     if row is not None:
         if not row.get("password_hash"):
-            return None                      # 设置页里显式关闭，env 不再生效
-        return {"hash": row["password_hash"], "totp": row.get("totp_secret") or "",
-                "source": "db"}
-    if config.ADMIN_PASSWORD:
-        return {"plain": config.ADMIN_PASSWORD, "totp": config.ADMIN_TOTP or "",
-                "source": "env"}
-    return None
+            creds = None                      # 设置页里显式关闭，env 不再生效
+        else:
+            creds = {"hash": row["password_hash"],
+                     "totp": row.get("totp_secret") or "", "source": "db"}
+    elif env_pw:
+        creds = {"plain": env_pw, "totp": env_totp or "", "source": "env"}
+    else:
+        creds = None
+    after_sig = (store.write_epoch(), config.ADMIN_PASSWORD, config.ADMIN_TOTP)
+    if after_sig == sig:
+        with _creds_lock:
+            _creds_cache.update(sig=sig, at=now, creds=creds)
+    return dict(creds) if creds is not None else None
 
 
-def required() -> bool:
-    return _creds() is not None
+_MISSING = object()
+
+
+def required(creds: Any = _MISSING) -> bool:
+    # creds=None 表示调用方已经查过且结论是「不需要登录」，与「没传」区分
+    if creds is _MISSING:
+        return _creds() is not None
+    return creds is not None
 
 
 def _b64(raw: bytes) -> str:
@@ -158,6 +204,7 @@ def set_credentials(password: str, totp: str | None = None) -> None:
     if not password:
         store.set_auth_config(None, None)
         store.audit_action("admin", "auth.disable", "admin", {})
+        invalidate_cache()
         return
     if len(password) < MIN_PASSWORD:
         raise ValueError(f"口令至少 {MIN_PASSWORD} 位")
@@ -170,6 +217,7 @@ def set_credentials(password: str, totp: str | None = None) -> None:
     # 换了密钥就把防重放的步号清零，否则新密钥会撞上旧步号
     store.set_counter("admin_totp_step", 0)
     store.audit_action("admin", "auth.update", "admin", {"totp": bool(totp)})
+    invalidate_cache()
 
 
 def new_totp() -> dict[str, str]:
@@ -192,8 +240,8 @@ def config_state() -> dict[str, Any]:
 
 # ---------------------------------------------------------------- 会话
 
-def _sign(payload: str) -> str:
-    c = _creds() or {}
+def _sign(payload: str, creds: dict[str, Any] | None = None) -> str:
+    c = creds if creds is not None else (_creds() or {})
     # 遗留令牌也当会话密钥：只配了 EDGE_ADMIN_TOKEN 时若退回空密钥，
     # 任何人都能自己签一个会话 cookie 绕过令牌（admin_guard 现在会话优先）。
     key = (config.SESSION_KEY or c.get("hash") or c.get("plain")
@@ -208,11 +256,12 @@ def issue_session(now: int | None = None) -> str:
     return f"{raw}.{_sign(raw)}"
 
 
-def check_session(token: str | None, now: int | None = None) -> bool:
+def check_session(token: str | None, now: int | None = None,
+                  creds: dict[str, Any] | None = None) -> bool:
     if not token or "." not in token:
         return False
     raw, sig = token.rsplit(".", 1)
-    if not hmac.compare_digest(sig, _sign(raw)):
+    if not hmac.compare_digest(sig, _sign(raw, creds)):
         return False
     try:
         body = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
@@ -221,8 +270,8 @@ def check_session(token: str | None, now: int | None = None) -> bool:
     return body.get("sub") == "admin" and body.get("exp", 0) > (now or int(time.time()))
 
 
-def check_password(password: str) -> bool:
-    c = _creds()
+def check_password(password: str, creds: dict[str, Any] | None = None) -> bool:
+    c = creds if creds is not None else _creds()
     if c is None:
         return True
     if "hash" in c:
@@ -241,12 +290,15 @@ def login(password: str, code: str, ip: str = "") -> dict[str, Any]:
         return {"ok": False, "error": f"失败次数过多，{wait // 60 + 1} 分钟后再试", "wait": wait}
 
     def fail(reason: str, message: str) -> dict[str, Any]:
-        _fails.setdefault(ip or "-", []).append(time.time())
+        now = time.time()
+        with _fails_lock:
+            _prune_fails(now)
+            _fails.setdefault(ip or "-", []).append(now)
         store.audit_action("anon", "auth.login", "admin",
                            {"result": reason, "ip": ip, "window": FAIL_WINDOW})
         return {"ok": False, "error": message}
 
-    if not check_password(password):
+    if not check_password(password, creds=c):
         return fail("bad_password", "口令不正确")
     if c["totp"]:
         step = totp_step(c["totp"], code)
@@ -256,7 +308,8 @@ def login(password: str, code: str, ip: str = "") -> dict[str, Any]:
         if step <= int(store.counters().get("admin_totp_step", 0)):
             return fail("totp_replay", "动态码已用过，等下一个再登录")
         store.set_counter("admin_totp_step", step)
-    _fails.pop(ip or "-", None)
+    with _fails_lock:
+        _fails.pop(ip or "-", None)
     store.audit_action("admin", "auth.login", "admin", {"result": "ok", "ip": ip})
     return {"ok": True, "token": issue_session()}
 

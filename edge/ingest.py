@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import threading
+import time
 from typing import Any
 
 from pydantic import ValidationError
@@ -50,12 +52,28 @@ def disk_free_mb() -> int:
         return -1
 
 
+_storage_cache: dict[str, Any] = {"at": 0.0, "min_mb": None, "ok": True}
+_storage_lock = threading.Lock()
+
+
 def storage_ok() -> bool:
-    """文档 §8.4：磁盘水位低于阈值时拒收，别把库写爆。"""
-    if config.MIN_FREE_MB <= 0:
+    """文档 §8.4：磁盘水位低于阈值时拒收，别把库写爆。
+
+    中间件和 ingest.process 对同一请求会各调一次；disk_usage 缓存 1 秒。
+    阈值变化（测试/配置热改）不命中缓存。
+    """
+    min_mb = config.MIN_FREE_MB
+    if min_mb <= 0:
         return True
-    free = disk_free_mb()
-    return free < 0 or free >= config.MIN_FREE_MB
+    now = time.time()
+    with _storage_lock:
+        if (_storage_cache["min_mb"] == min_mb
+                and now - _storage_cache["at"] < 1.0):
+            return bool(_storage_cache["ok"])
+        free = disk_free_mb()
+        ok = free < 0 or free >= min_mb
+        _storage_cache.update(at=now, min_mb=min_mb, ok=ok)
+        return ok
 
 
 def process(body: dict[str, Any], transport_device: str | None = None) -> dict[str, Any]:
@@ -100,14 +118,6 @@ def process(body: dict[str, Any], transport_device: str | None = None) -> dict[s
     k_min = int(store.get_settings().get("k_min", config.K_MIN))
     low_rows = [a for a in msg.aggregates if a.k < k_min]
     kept = [a for a in msg.aggregates if a.k >= k_min]
-    if msg.privacy.k < k_min:
-        store.audit_action("device", "privacy.k_claimed_low", msg.device_id,
-                           {"claimed": msg.privacy.k, "k_min": k_min,
-                            "rows_below": len(low_rows)})
-    # 计数器把「端自己抑制的」和「边丢掉的」都算上；回执只报边丢了几行
-    if len(low_rows) or msg.privacy.suppressed:
-        store.bump("suppressed_buckets", len(low_rows) + (msg.privacy.suppressed or 0))
-
     agg = [a.model_dump() for a in kept]
     # 建议文案按不可信数据处理：入库前过一遍正则 + 词典
     adv = []
@@ -116,22 +126,34 @@ def process(body: dict[str, Any], transport_device: str | None = None) -> dict[s
         clean, hits = privacy.scrub(a.text)
         scrubbed += sum(hits.values())
         adv.append({**a.model_dump(), "text": clean})
-    if scrubbed:
-        store.bump("text_scrubbed", scrubbed)
     safe_body = dict(body)
     if adv:
         safe_body["advice"] = [{**a, "text": b["text"]} for a, b in zip(body.get("advice", []), adv)]
-    # 端上报了什么就登记什么：换模块不需要改边
-    for a in kept:
-        catalog.upsert(msg.device_id, a.metric, a.module_id, a.package_id,
-                       a.label, a.unit, a.table, a.decimals)
-    store.ensure_device(msg.device_id)
-    accepted = store.insert_batch(msg.device_id, bid, msg.window.from_,
-                                  msg.window.to, safe_body, agg, adv)
-    # 端的时间戳可以比现在晚：直接写会把设备钉成「永远在线」
-    store.touch_device(msg.device_id, min(msg.window.to, store.now_ms()))
-    if accepted:
-        store.bump("batches")
+    # 一条报文的所有写入合并成一个事务：以前每个指标/计数器各 commit 一次，
+    # SQLCipher WAL 下每次都是一次 fsync，高密度上报直接卡死。
+    # 重复重放（insert_batch 返回 False）不能再改计数/审计/目录/设备状态。
+    with store.transaction() as conn:
+        accepted = store.insert_batch(msg.device_id, bid, msg.window.from_,
+                                      msg.window.to, safe_body, agg, adv)
+        if accepted:
+            if msg.privacy.k < k_min:
+                store.audit_action("device", "privacy.k_claimed_low", msg.device_id,
+                                   {"claimed": msg.privacy.k, "k_min": k_min,
+                                    "rows_below": len(low_rows)})
+            # 计数器把「端自己抑制的」和「边丢掉的」都算上；回执只报边丢了几行
+            if len(low_rows) or msg.privacy.suppressed:
+                store.bump("suppressed_buckets",
+                           len(low_rows) + (msg.privacy.suppressed or 0))
+            if scrubbed:
+                store.bump("text_scrubbed", scrubbed)
+            # 端上报了什么就登记什么：换模块不需要改边
+            for a in kept:
+                catalog.upsert(msg.device_id, a.metric, a.module_id, a.package_id,
+                               a.label, a.unit, a.table, a.decimals, conn=conn)
+            store.ensure_device(msg.device_id)
+            # 端的时间戳可以比现在晚：直接写会把设备钉成「永远在线」
+            store.touch_device(msg.device_id, min(msg.window.to, store.now_ms()))
+            store.bump("batches")
     return {"accepted": accepted, "batch_id": bid,
             "code": "accepted" if accepted else "duplicate",
             "suppressed": len(low_rows)}
