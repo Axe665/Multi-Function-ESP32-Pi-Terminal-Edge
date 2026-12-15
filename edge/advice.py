@@ -42,6 +42,17 @@ def generate(payload: dict) -> dict:
     except Exception as e:  # noqa: BLE001 — 坏报文只影响这一条建议
         return {"ok": False, "status": "invalid_payload", "detail": str(e)[:200]}
 
+    # 云端 9B 在「未知/零值电量」指标排在变化次数前面时，会把数值写到错误
+    # 指标上（实测 battery_percent=0 在 changes=6 前面 → 文本把 6.0 说成电量，
+    # 云端数字校验拒绝 → 整批 503 → 端回退本地）。转发前按 |mean| 降序，
+    # 让信息量大的指标排在前面；只影响云端提示中的顺序，不改任何字段。
+    metrics = payload.get("metrics")
+    if isinstance(metrics, list) and len(metrics) > 1:
+        payload = {**payload, "metrics": sorted(
+            metrics,
+            key=lambda m: abs(float(m.get("mean") or 0.0))
+            if isinstance(m, dict) and isinstance(m.get("mean"), (int, float)) else 0.0,
+            reverse=True)}
     headers = {"Authorization": f"Bearer {config.CLOUD_TOKEN}"} if config.CLOUD_TOKEN else {}
     kwargs = _client_kwargs()
     last: dict = {"ok": False, "status": "unreachable", "detail": "没有可用的云地址"}
