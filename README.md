@@ -16,7 +16,7 @@
 ![管理员登录](docs/screenshots/login-dark.png)
 
 截图按 1900×1040 截；亮色是默认，暗色走 `[data-theme="dark"]`，首次打开跟随系统。
-总览在 1900×1040 下整屏不滚动（`web/tests/smoke.mjs` 会拦）。
+页面按标准 M3 宽松密度自然纵向滚动；1024px 起桌面可用，smoke 检查顶栏、关键区块、控制台无报错与 1024/1900 下无横向溢出。
 
 ## 边、云两仓的分工
 
@@ -73,9 +73,10 @@
 
 ## 每个页面回答一个问题
 
-前端是 Vue 3 + Vite + ECharts，样式用自写的 Material 3 token（颜色角色、字阶、形状、
-状态层、密度都按 m3.material.io 的定义，不引组件库）。亮色默认，侧栏左下角可切暗色；
-ECharts 图表与数据流缩略图都会跟着换主题；紧凑密度（行高 40px）为了在一屏里多看 30% 的数据。
+前端是 Vue 3 + Vite + ECharts，颜色/字阶/形状/间距按 Material 3 token 实现；标准控件使用
+`@material/web`，导航轨、卡片、图表与表格是同套 token 的 M3 Expressive 外壳。亮色默认，
+顶栏右上角可切暗色，ECharts 会跟着换主题；标准 M3 宽松密度（控件 48dp、列表/表格行 48–56px），
+页面自然纵向滚动，1024px 起桌面可用。
 
 | 页面 | 它回答的问题 | 关键内容 |
 |---|---|---|
@@ -98,7 +99,7 @@ python3 -m pip install -r requirements.txt
 ```bash
 cd web && npm install && npm run dev     # http://127.0.0.1:5173，/api 代理到 8001
 npm run build                            # 产物 dist/ 不进仓库，镜像里多阶段构建
-node tests/smoke.mjs http://127.0.0.1:5173   # 逐页冒烟：顶栏、区块、控制台、整屏不滚动
+node tests/smoke.mjs http://127.0.0.1:5173   # 逐页冒烟：顶栏、区块、控制台、1024/1900 无横向溢出
 python3 scripts/icons.py                 # 加了新图标才跑：重抽子集字体 + 名字表
 ```
 
@@ -237,7 +238,7 @@ HTTPS  POST /ingest/telemetry                                   ← 兜底通道
 - **写入口默认要令牌**：首次启动生成 `data/ingest_token`（0600），HTTP `POST /ingest/*` 无令牌直接 401；`/health` 里 `ingest_token` 显示 `set`。
 - **吊销即时生效**：`/devices/{id}/revoke` 重写 `certs/crl.pem`，mosquitto 的 `crlfile` 读它；消息层再按 `device_id` 拒收，不用等 broker 重载。
 - **下发命令真的走 MQTT**：`POST /devices/{id}/cmd` 发布到 `orpi/v1/{id}/cmd` 并写 `device.cmd` 审计；演示环境同时本地补一个窗口。
-- **总览重做**：首屏 6 块图（链路矩阵、每设备 24h 走势、7×24 异常、建议风险、24h 对比、指标覆盖），弹性栅格在 1900 / 1440 / 1366 下都整屏无滚动。
+- **总览重做**：首屏 6 块图（链路矩阵、每设备 24h 走势、7×24 异常、建议风险、24h 对比、指标覆盖），页面自然滚动，1024px 起桌面可用。
 - **逐设备 ACL 真的测过**：`scripts/verify_acl.sh` 用边 CA 现签一张临时证书连 8883，实测「自己的 telemetry 能发、自己的 cmd 能收、别人的遥测与通配订阅被拒」，跑完删证书与库里的签发记录：
   ```
   [PASS] 自己的遥测能发     [PASS] 自己的 cmd 能收（边可下发）
