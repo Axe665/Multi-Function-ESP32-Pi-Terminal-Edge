@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import re
 import secrets
@@ -910,6 +911,26 @@ def _model_advice_impl(body: dict[str, Any], request: Request) -> dict[str, Any]
             "errors": e.errors(include_url=False, include_context=False)[:5],
         })
 
+    # 测试专用：云不可用时模拟一条 L1-out 云端建议，走完整的
+    # mTLS → /v1/model/trend → Pi L1OutClient → adviceReady 路径。
+    # 默认不设置 EDGE_MOCK_ADVICE，生产行为不变。
+    if os.getenv("EDGE_MOCK_ADVICE") == "1":
+        now_ms = int(time.time() * 1000)
+        return {
+            "schema": "orpi.advice.v1",
+            "items": [{
+                "text": "（模拟云端）红外对射持续被遮挡，建议先确认现场人员与设备状态，再决定是否复位护栏。",
+                "risk": "warning",
+                "confidence": 0.92,
+                "metric": "sample.ir_fence",
+                "rule_id": "mock-cloud-ir-fence",
+                "generated_at": now_ms,
+            }],
+            "source": "api",
+            "model": "mock-edge",
+            "device_id": device_id,
+            "request_id": req.request_id,
+        }
     out = advice_proxy.generate(req.model_dump(by_alias=True))
     if not out.get("ok"):
         status = {
