@@ -284,6 +284,11 @@ HTTPS  POST /ingest/telemetry                                   ← 兜底通道
 
 拒收是整份 422，不做"过滤后放行"；计数在 `/api/v1/privacy` 与设置页自检里可查。
 
+### 文本脱敏
+
+- 建议文本入库前由 `edge/privacy.py` 二次脱敏：先匹配 18 位证件号，再匹配邮箱、序列号/中文标签和设备号，最后匹配手机号，避免手机号规则截断身份证；中文标签不依赖 `\b` 边界，避免「设备序列号」等无空格写法漏检。命中计数进入 `/api/v1/privacy` 与审计。
+- 本地测试库 `t1.db`、`tdata/edge.key`、`tdata/ingest_token` 只留在本机（文件权限 0600，已加入 `.gitignore`），不得提交；如果真实密钥/令牌曾进入 Git 历史，应轮换并在部署侧评估清理历史。
+
 ## API
 
 完整定义见 [`contracts/openapi/edge.yaml`](contracts/openapi/edge.yaml)，运行时 Swagger 在 `/api/docs`。
@@ -330,7 +335,7 @@ HTTPS  POST /ingest/telemetry                                   ← 兜底通道
 python3 -m unittest discover -s tests -t . -v
 ```
 
-**118 个用例**：契约与示例（含 advice / status / cmd、vendor 只放 schema 或标了 example）、摄取边界（原始字段 / 行级 k<5 / 幂等 / 限速 / 2 MB 请求体上限 / 磁盘水位）、分析口径
+**204 个用例**：文本脱敏（身份证优先于手机号、中文标签边界）、契约与示例（含 advice / status / cmd、vendor 只放 schema 或标了 example）、摄取边界（原始字段 / 行级 k<5 / 幂等 / 限速 / 2 MB 请求体上限 / 磁盘水位）、分析口径
 （热力图不重复、报表样本数等于日聚合之和）、CA 与配对与 CRL、
 MQTT 真实报文往返、mDNS 只收 CA 指纹对得上的云、退避序列、发件箱 7 天过期、保留期清理、每日快照、
 SQLCipher 加密与错误口令拒绝、异常需连续窗口、告警合并与确认/静音/审计。

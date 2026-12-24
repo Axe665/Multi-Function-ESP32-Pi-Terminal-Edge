@@ -8,13 +8,19 @@ from __future__ import annotations
 import re
 from typing import Iterable
 
-# 号码类：手机、证件、邮箱、设备序列号
+# 号码类：先匹配更长的结构化实体（证件、邮箱、设备序列号），最后匹配手机号，
+# 避免 11 位手机号规则把 18 位身份证等长实体截成半截。
+# 中文/英文标签混排时不使用 \b：Python 的 \w 包含汉字，`\b序列号` 会在
+# 「设备序列号」这类无空格中文上下文里失效。
 PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
-    (re.compile(r"1[3-9]\d{9}"), "[手机号]", "phone"),
-    (re.compile(r"\b\d{17}[\dXx]\b"), "[证件号]", "id_card"),
+    (re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"),
+     "[证件号]", "id_card"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "[邮箱]", "email"),
-    (re.compile(r"\b(?:SN|SNR|序列号)[:：]?\s*[A-Z0-9][A-Z0-9-]{5,}\b"), "[设备号]", "serial"),
-    (re.compile(r"\b(?:mt|orpi)-[a-z0-9-]{3,}\b", re.I), "[设备号]", "device_id"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:设备序列号|设备号|序列号|SNR|SN)[:：]?\s*[A-Z0-9][A-Z0-9-]{5,}(?![A-Za-z0-9-])"),
+     "[设备号]", "serial"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:mt|orpi)-[a-z0-9-]{3,}(?![A-Za-z0-9-])", re.I),
+     "[设备号]", "device_id"),
+    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[手机号]", "phone"),
 ]
 
 # 词典：姓氏 + 常见地名后缀。命中即替换，不做 NER。
